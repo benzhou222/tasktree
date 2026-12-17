@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 
+import '../accent_schemes.dart';
 import '../app_state.dart';
 import '../models.dart';
+import '../undo_feedback.dart';
+import 'project_form_dialog.dart';
 import 'task_editor.dart';
 import 'task_tile.dart';
 
@@ -79,45 +82,33 @@ class _ProjectScreenState extends State<ProjectScreen> {
     return rows;
   }
 
-  /// 行内“新任务”入口：前置与任务行逐列对齐——24px 箭头占位 + 40px 状态槽
-  /// （「+」居中，与状态 IconButton 同构），使「+」落在状态标示列、文字落在标题列
-  Widget _addTaskButton(
-    BuildContext context,
-    ThemeData theme,
-    String projectId,
-  ) {
+  /// 行内“新任务”入口：交给 [_AddTaskButton]（带边框 + 悬停动态阴影 + 行对齐）
+  Widget _addTaskButton(BuildContext context, String projectId) {
+    return _AddTaskButton(
+      onTap: () => showTaskEditor(context, state: state, projectId: projectId),
+    );
+  }
+
+  /// 顶栏粗野主义方形按钮：44×44、粗边框、小圆角、悬停填充粉彩
+  Widget _barButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 4, 16, 12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: () =>
-            showTaskEditor(context, state: state, projectId: projectId),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 展开箭头占位（与任务行同宽 24）
-              const SizedBox(width: 24),
-              // 状态标示槽：与状态 IconButton 同宽 40、「+」居中 → 落在状态图标列
-              SizedBox(
-                width: 40,
-                child: Center(
-                  child: Icon(
-                    Icons.add,
-                    size: 20,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Text(
-                '新任务',
-                style: theme.textTheme.bodyLarge?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: IconButton(
+        icon: Icon(icon, size: 20),
+        tooltip: tooltip,
+        onPressed: onPressed,
+        style: IconButton.styleFrom(
+          padding: EdgeInsets.zero,
+          minimumSize: const Size(44, 44),
+          hoverColor: scheme.primaryContainer.withValues(alpha: 0.5),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(6),
+            side: BorderSide(color: scheme.outline, width: 2),
           ),
         ),
       ),
@@ -136,7 +127,9 @@ class _ProjectScreenState extends State<ProjectScreen> {
             child: const Text('取消'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade600),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('删除'),
           ),
@@ -146,6 +139,9 @@ class _ProjectScreenState extends State<ProjectScreen> {
     if (ok == true) {
       state.deleteProject(p.id);
       state.closeProject();
+      if (mounted) {
+        showUndoSnackBar(context, state, '已删除项目「${p.name}」');
+      }
     }
   }
 
@@ -176,31 +172,29 @@ class _ProjectScreenState extends State<ProjectScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
+          leading: _barButton(
+            icon: Icons.arrow_back,
             tooltip: '返回首页',
             onPressed: state.closeProject,
           ),
           title: Text(project.name),
           actions: [
-            IconButton(
+            _barButton(
               tooltip: state.viewMode == TaskViewMode.tree
                   ? '切换为列表视图'
                   : '切换为树状视图',
-              icon: Icon(
-                state.viewMode == TaskViewMode.tree
-                    ? Icons.view_list
-                    : Icons.account_tree,
-              ),
+              icon: state.viewMode == TaskViewMode.tree
+                  ? Icons.view_list
+                  : Icons.account_tree,
               onPressed: () => state.setViewMode(
                 state.viewMode == TaskViewMode.tree
                     ? TaskViewMode.list
                     : TaskViewMode.tree,
               ),
             ),
-            IconButton(
+            _barButton(
               tooltip: '搜索',
-              icon: const Icon(Icons.search),
+              icon: Icons.search,
               onPressed: () {
                 setState(() => _searchMode = !_searchMode);
                 if (!_searchMode) {
@@ -209,34 +203,50 @@ class _ProjectScreenState extends State<ProjectScreen> {
                 }
               },
             ),
-            IconButton(
+            _barButton(
               tooltip: '全部展开',
-              icon: const Icon(Icons.unfold_more),
+              icon: Icons.unfold_more,
               onPressed: () => state.expandAll(true),
             ),
-            IconButton(
+            _barButton(
               tooltip: '全部折叠',
-              icon: const Icon(Icons.unfold_less),
+              icon: Icons.unfold_less,
               onPressed: () => state.expandAll(false),
             ),
-            PopupMenuButton<String>(
-              tooltip: '项目操作',
-              onSelected: (v) async {
-                if (v == 'edit') {
-                  // 复用首页的编辑对话框逻辑：直接内联一个简单对话框
-                  await _editProjectDialog(project);
-                }
-                if (v == 'delete') _confirmDeleteProject(project);
-              },
-              itemBuilder: (ctx) => const [
-                PopupMenuItem(value: 'edit', child: Text('编辑项目')),
-                PopupMenuItem(value: 'delete', child: Text('删除项目')),
-              ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: PopupMenuButton<String>(
+                tooltip: '项目操作',
+                icon: Icon(Icons.more_vert, size: 20),
+                style: IconButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(44, 44),
+                  hoverColor: theme.colorScheme.primaryContainer
+                      .withValues(alpha: 0.5),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    side: BorderSide(color: theme.colorScheme.outline, width: 2),
+                  ),
+                ),
+                onSelected: (v) async {
+                  if (v == 'edit') {
+                    // 复用首页的编辑对话框逻辑：直接内联一个简单对话框
+                    await _editProjectDialog(project);
+                  }
+                  if (v == 'delete') _confirmDeleteProject(project);
+                },
+                itemBuilder: (ctx) => const [
+                  PopupMenuItem(value: 'edit', child: Text('编辑项目')),
+                  PopupMenuItem(value: 'delete', child: Text('删除项目')),
+                ],
+              ),
             ),
           ],
         ),
         body: Column(
           children: [
+            // 顶栏底部 2px 墨色边线（粗野主义分隔）
+            Container(height: 2, color: theme.colorScheme.outline),
             if (_searchMode)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -247,7 +257,6 @@ class _ProjectScreenState extends State<ProjectScreen> {
                     hintText: '搜索任务标题或备注…',
                     prefixIcon: const Icon(Icons.search),
                     isDense: true,
-                    border: const OutlineInputBorder(),
                     suffixIcon: state.filter.isEmpty
                         ? null
                         : IconButton(
@@ -297,19 +306,31 @@ class _ProjectScreenState extends State<ProjectScreen> {
                 ],
               ),
             ),
-            const Divider(height: 1),
+            const Divider(height: 2),
             Expanded(
               child: rows.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            state.filter.isNotEmpty
-                                ? Icons.search_off
-                                : Icons.inbox_outlined,
-                            size: 56,
-                            color: theme.colorScheme.outline,
+                          Container(
+                            width: 88,
+                            height: 88,
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: theme.colorScheme.outline,
+                                width: 2.5,
+                              ),
+                            ),
+                            child: Icon(
+                              state.filter.isNotEmpty
+                                  ? Icons.search_off
+                                  : Icons.inbox_outlined,
+                              size: 44,
+                              color: theme.colorScheme.onPrimaryContainer,
+                            ),
                           ),
                           const SizedBox(height: 12),
                           Text(
@@ -343,11 +364,11 @@ class _ProjectScreenState extends State<ProjectScreen> {
                       ),
                     )
                   : ListView.builder(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
                       itemCount: rows.length + 1, // +1 = 行内“新任务”入口
                       itemBuilder: (context, i) {
                         if (i == rows.length) {
-                          return _addTaskButton(context, theme, project.id);
+                          return _addTaskButton(context, project.id);
                         }
                         final row = rows[i];
                         return TaskTile(
@@ -369,45 +390,95 @@ class _ProjectScreenState extends State<ProjectScreen> {
   }
 
   Future<void> _editProjectDialog(Project p) async {
-    final nameCtrl = TextEditingController(text: p.name);
-    final descCtrl = TextEditingController(text: p.description);
-    final confirmed = await showDialog<bool>(
+    final result = await showDialog<({String name, String description})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('编辑项目'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              autofocus: true,
-              decoration: const InputDecoration(labelText: '项目名称'),
+      builder: (ctx) => ProjectFormDialog(existing: p),
+    );
+    if (result == null) return;
+    state.updateProject(p.id, name: result.name, description: result.description);
+  }
+}
+
+/// 行内“新任务”入口：粗野主义带边框按钮。
+///
+/// - 左右对齐：外边距（左 12 / 右 4）与任务行一致，按钮盒左右缘与行对齐；
+///   内左 8px 补偿 2px 边框，使「+」与状态图标、文字与标题逐列对齐
+/// - 动态阴影：悬停时硬阴影偏移 0 → (3,3) 动画展开（120ms）
+/// - 收窄：垂直内边距 5，比任务行更矮
+class _AddTaskButton extends StatefulWidget {
+  const _AddTaskButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<_AddTaskButton> createState() => _AddTaskButtonState();
+}
+
+class _AddTaskButtonState extends State<_AddTaskButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      // 与任务行外边距一致（左 0：列表 padding 已含 12 / 右 4）：盒子左右缘与行对齐
+      padding: const EdgeInsets.fromLTRB(0, 2, 4, 10),
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          curve: Curves.easeOut,
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: scheme.outline, width: 2),
+            boxShadow: _hovered
+                ? [
+                    BoxShadow(
+                      color: hardShadowColor(theme),
+                      offset: const Offset(3, 3),
+                    ),
+                  ]
+                : null,
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            hoverColor: scheme.primaryContainer.withValues(alpha: 0.5),
+            onTap: widget.onTap,
+            child: Padding(
+              // 左 8 补偿 2px 边框：内容列与任务行逐列对齐
+              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 8),
+              child: Row(
+                children: [
+                  // 展开箭头占位（与任务行同宽 24）
+                  const SizedBox(width: 24),
+                  // 状态标示槽：与状态 IconButton 同宽 44、「+」居中 → 与状态图标同列
+                  SizedBox(
+                    width: 44,
+                    child: Center(
+                      child: Icon(
+                        Icons.add,
+                        size: 20,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '新任务',
+                    style: theme.textTheme.bodyLarge?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: descCtrl,
-              decoration: const InputDecoration(labelText: '描述（可选）'),
-            ),
-          ],
+          ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          ),
-        ],
       ),
     );
-    final name = nameCtrl.text.trim();
-    final description = descCtrl.text.trim();
-    nameCtrl.dispose();
-    descCtrl.dispose();
-    if (confirmed == true && name.isNotEmpty) {
-      state.updateProject(p.id, name: name, description: description);
-    }
   }
 }

@@ -88,6 +88,16 @@ class StorageService {
     await tmp.rename(file.path);
   }
 
+  /// 写入任意路径的文本文件（导出备份用）
+  Future<void> writeTextFile(String path, String content) async {
+    await File(path).writeAsString(content, flush: true);
+  }
+
+  /// 读取任意路径的文本文件（导入备份用）
+  Future<String> readTextFile(String path) async {
+    return File(path).readAsString();
+  }
+
   /// 数据文件路径（用于在界面上提示用户备份位置）
   Future<String?> describeLocation() async {
     if (kIsWeb) return '浏览器本地存储';

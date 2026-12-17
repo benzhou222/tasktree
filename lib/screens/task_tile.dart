@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../accent_schemes.dart';
 import '../app_state.dart';
 import '../models.dart';
+import '../undo_feedback.dart';
 import 'task_editor.dart';
 
 /// 树状视图层级连接线绘制层的 key（测试用）
@@ -20,18 +22,19 @@ enum _DropZone { before, into, after }
 
 /// 单个任务节点行（树状缩进）
 ///
-/// 交互设计：
+/// 交互设计（新粗野主义）：
+/// - 行 = 粗边框块（悬停出现硬偏移阴影）；进度 = 行背景薄荷填充（宽 = 进度%）
 /// - 点击任务行：展开/折叠子任务（叶子任务无操作）
 /// - 状态图标：叶子任务点击循环切换（待办 → 进行中 → 已完成）；
 ///   父任务的标示由所有子任务的汇总进度决定（不可点击）
-/// - 直接操作按钮：添加子任务、编辑、删除
+/// - 行尾直接按钮：添加子任务、编辑；低频操作收进「⋯」菜单：
+///   复制任务（含子树）、粘贴为子任务 / 粘贴到此任务之后（仅剪贴板非空时）、
+///   上移/下移、子树状态切换、删除任务
 /// - 拖动（长按）= 位置调整 + 改变层级的统一入口：
 ///   - 落在目标行上 1/4 → 插到其前面成为同级（行顶部插入线）
 ///   - 落在目标行中 1/2 → 成为其子任务（整行高亮）
 ///   - 落在目标行下 1/4 → 插到其后面成为同级（行底部插入线）
 ///   - 拖到自己子树内被拒绝（无任何指示，防止环）
-/// - 菜单（低频操作）：复制任务（含子树）、粘贴为子任务 / 粘贴到此任务
-///   之后（仅剪贴板非空时出现）、上移/下移、子树状态切换
 /// - 视图模式：列表视图（缩进平铺）或树状视图（│├└ 层级连接线），
 ///   由项目页顶栏按钮切换（[AppState.viewMode]）
 class TaskTile extends StatefulWidget {
@@ -65,6 +68,9 @@ class _TaskTileState extends State<TaskTile>
     with SingleTickerProviderStateMixin {
   /// 拖动悬停在本行时的当前落点区域；null = 未悬停或被拒绝
   _DropZone? _zone;
+
+  /// 鼠标悬停：出现硬偏移阴影（粗野主义的"抬起"反馈）
+  bool _hovered = false;
 
   /// 状态切换时的"弹跳"反馈动画（控制器 + 缩放曲线 1 → 1.4 → 1）
   late final AnimationController _popController;
@@ -100,27 +106,27 @@ class _TaskTileState extends State<TaskTile>
   AppState get state => widget.state;
   bool get expanded => widget.expanded;
 
-  /// "进行中"状态色：柔和琥珀金（比纯 amber 更耐看，深色模式下不刺眼）
-  static const Color _doingColor = Color(0xFFE8A33D);
+  /// 硬阴影颜色：见 [hardShadowColor]
+  Color _shadowColor(ThemeData theme) => hardShadowColor(theme);
 
   /// 状态标示颜色：
   /// - 父任务（有子任务）：由所有子任务的汇总进度决定
-  ///   （0% → 待办灰；>0% → 进行中琥珀；~100% → 完成绿）
+  ///   （0% → 待办灰；>0% → 进行中奶油黄；~100% → 完成薄荷）
   /// - 叶子任务：由自身状态决定
   Color _statusColor(ThemeData theme) {
-    if (node.isEffectivelyDone) return Colors.green;
+    if (node.isEffectivelyDone) return theme.colorScheme.secondary;
     if (node.hasChildren) {
       return node.progress > 0
-          ? _doingColor
-          : theme.colorScheme.outline;
+          ? theme.colorScheme.tertiary
+          : theme.colorScheme.onSurfaceVariant;
     }
     switch (node.status) {
       case TaskStatus.todo:
-        return theme.colorScheme.outline;
+        return theme.colorScheme.onSurfaceVariant;
       case TaskStatus.doing:
-        return _doingColor;
+        return theme.colorScheme.tertiary;
       case TaskStatus.done:
-        return Colors.green;
+        return theme.colorScheme.secondary;
     }
   }
 
@@ -157,14 +163,25 @@ class _TaskTileState extends State<TaskTile>
             child: const Text('取消'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade600),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('删除'),
           ),
         ],
       ),
     );
-    if (ok == true) state.deleteTask(node.id);
+    if (ok == true) {
+      state.deleteTask(node.id);
+      if (context.mounted) {
+        showUndoSnackBar(
+          context,
+          state,
+          '已删除「${node.title}」及其子树',
+        );
+      }
+    }
   }
 
   /// 把落点的全局坐标换算到本行局部坐标并判定落点区域：
@@ -201,7 +218,11 @@ class _TaskTileState extends State<TaskTile>
     final tree = state.viewMode == TaskViewMode.tree;
 
     return Padding(
-      padding: EdgeInsets.only(left: tree ? 0 : depth * 22.0, right: 4),
+      padding: EdgeInsets.only(
+        left: tree ? 0 : depth * 22.0,
+        right: 4,
+        bottom: 6,
+      ),
       // 整行作为拖放目标：拒绝自己与自己的子树（防止环），其余行都可放置
       child: DragTarget<DropTarget>(
         onWillAcceptWithDetails: (details) =>
@@ -231,17 +252,22 @@ class _TaskTileState extends State<TaskTile>
             // 使 DragTargetDetails.offset 携带落点的全局坐标，
             // 供 onMove/onAcceptWithDetails 计算插入位置
             dragAnchorStrategy: pointerDragAnchorStrategy,
-            feedback: Material(
-              elevation: 4,
-              borderRadius: BorderRadius.circular(6),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                child: Text(
-                  node.title,
-                  style: const TextStyle(fontWeight: FontWeight.w500),
+            // 拖动中的任务块：粗边框 + 硬阴影
+            feedback: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surface,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: theme.colorScheme.outline, width: 2),
+                boxShadow: [
+                  BoxShadow(color: _shadowColor(theme), offset: const Offset(4, 4)),
+                ],
+              ),
+              child: Text(
+                node.title,
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.onSurface,
                 ),
               ),
             ),
@@ -281,7 +307,7 @@ class _TaskTileState extends State<TaskTile>
                     highlight: hovering && _zone == _DropZone.into,
                   ),
                 ),
-                // 插入线指示：顶部 = 插到前面；底部 = 插到后面
+                // 插入线指示：顶部 = 插到前面；底部 = 插到后面（墨色实线）
                 if (hovering &&
                     (_zone == _DropZone.before || _zone == _DropZone.after))
                   Positioned(
@@ -294,7 +320,7 @@ class _TaskTileState extends State<TaskTile>
                         height: 3,
                         margin: const EdgeInsets.symmetric(horizontal: 2),
                         decoration: BoxDecoration(
-                          color: theme.colorScheme.primary,
+                          color: theme.colorScheme.outline,
                           borderRadius: BorderRadius.circular(1.5),
                         ),
                       ),
@@ -308,17 +334,63 @@ class _TaskTileState extends State<TaskTile>
     );
   }
 
-  /// 树状视图：按嵌套深度着色，越深背景越明显，形成清晰的层级"阶梯"，
-  /// 让树状结构与列表视图一眼可辨（根任务保持基础背景，突出层级对比）
-  Color _depthBackground(int depth, ColorScheme scheme) {
-    if (depth <= 0) return scheme.surface;
-    final t = (0.07 * depth).clamp(0.0, 0.21);
-    return Color.alphaBlend(
-      scheme.primary.withValues(alpha: t),
-      scheme.surface,
+  /// 粗野主义方形图标按钮：44×44、粗边框、小圆角、悬停填充粉彩
+  Widget _brutalIconButton(
+    ThemeData theme, {
+    required IconData icon,
+    required Color iconColor,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return IconButton(
+      icon: Icon(icon, size: 20, color: iconColor),
+      tooltip: tooltip,
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        padding: EdgeInsets.zero,
+        minimumSize: const Size(44, 44),
+        hoverColor: theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(6),
+          side: BorderSide(color: theme.colorScheme.outline, width: 2),
+        ),
+      ),
     );
   }
 
+  /// 截止日期 chip：奶油黄粉彩块（逾期转珊瑚红）；粗边框小圆角
+  Widget _dueChip(ThemeData theme, bool overdue) {
+    final scheme = theme.colorScheme;
+    final fg = overdue ? scheme.error : scheme.onSurface;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: overdue ? scheme.errorContainer : scheme.tertiaryContainer,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(
+          color: overdue ? scheme.error : scheme.outline,
+          width: 1.5,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.event, size: 12, color: fg),
+          const SizedBox(width: 3),
+          Text(
+            _formatDate(node.dueDate!),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: fg,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 行主体：粗边框块（悬停硬阴影）+ 进度背景填充 + 内容行
   Widget _buildRow(
     BuildContext context,
     ThemeData theme,
@@ -327,245 +399,263 @@ class _TaskTileState extends State<TaskTile>
     bool overdue, {
     bool highlight = false,
   }) {
-    final tree = state.viewMode == TaskViewMode.tree;
+    final scheme = theme.colorScheme;
+    final ink = scheme.outline;
     return InkWell(
       // 点击任务行 = 展开/折叠（叶子任务无操作）
       onTap: node.hasChildren ? () => state.toggleExpanded(node.id) : null,
-      child: Container(
-        decoration: BoxDecoration(
-          color: highlight
-              ? theme.colorScheme.primaryContainer.withValues(alpha: 0.5)
-              : (tree ? _depthBackground(depth, theme.colorScheme) : null),
-          borderRadius: BorderRadius.circular(10),
-          border: highlight
-              ? Border.all(color: theme.colorScheme.primary, width: 1.5)
-              : null,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-          child: Row(
-            children: [
-              // 展开/折叠箭头（旋转动画：收起 → 右，展开 → 下）
-              SizedBox(
-                width: 24,
-                child: node.hasChildren
-                    ? AnimatedRotation(
-                        turns: expanded ? 0.25 : 0.0,
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeInOut,
-                        child: Icon(
-                          Icons.chevron_right,
-                          size: 20,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      )
-                    : null,
-              ),
-              // 状态标示：叶子任务点击循环切换；
-              // 父任务的标示由子任务汇总进度决定（不可点击，子树操作用菜单）
-              IconButton(
-                icon: ScaleTransition(
-                  scale: _popScale,
-                  child: Icon(
-                    _statusIcon(),
-                    color: _statusColor(theme),
-                    size: 20,
-                  ),
-                ),
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                tooltip: node.hasChildren
-                    ? '状态由子任务进度决定（当前 '
-                        '${node.progress.toStringAsFixed(0)}%）'
-                    : '当前：${node.status.label}（点击切换）',
-                onPressed: node.hasChildren
-                    ? null
-                    : () {
-                        _popController.forward(from: 0);
-                        state.cycleStatus(node.id);
-                      },
-              ),
-              const SizedBox(width: 4),
-              // 标题 + 备注 + 截止日期
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      node.title,
-                      style: theme.textTheme.bodyLarge?.copyWith(
-                        decoration: done ? TextDecoration.lineThrough : null,
-                        color: done ? theme.colorScheme.onSurfaceVariant : null,
+      borderRadius: BorderRadius.circular(6),
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          curve: Curves.easeOut,
+          decoration: BoxDecoration(
+            color: highlight ? scheme.primaryContainer : scheme.surface,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: highlight ? scheme.primary : ink,
+              width: highlight ? 2.5 : 2,
+            ),
+            boxShadow: (highlight || _hovered)
+                ? [BoxShadow(color: _shadowColor(theme), offset: const Offset(3, 3))]
+                : null,
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LayoutBuilder(
+              builder: (ctx, constraints) => Stack(
+                children: [
+                  // 进度背景填充：自左向右的薄荷块，宽 = 进度%（落点高亮时隐藏）
+                  if (!highlight && progress > 0)
+                    Positioned(
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: constraints.maxWidth *
+                          (progress / 100).clamp(0.0, 1.0),
+                      child: IgnorePointer(
+                        child: Container(color: scheme.secondaryContainer),
                       ),
-                      overflow: TextOverflow.ellipsis,
                     ),
-                    if (node.dueDate != null || node.notes.isNotEmpty)
-                      Row(
-                        children: [
-                          if (node.dueDate != null) ...[
-                            // 截止日期 chip（友好药丸样式；逾期变红）
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: overdue
-                                    ? Colors.red.withValues(alpha: 0.12)
-                                    : theme.colorScheme.surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.event,
-                                    size: 12,
-                                    color: overdue
-                                        ? Colors.red
-                                        : theme.colorScheme.onSurfaceVariant,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 8,
+                      horizontal: 10,
+                    ),
+                    child: Row(
+                      children: [
+                        // 展开/折叠箭头（旋转动画：收起 → 右，展开 → 下）
+                        SizedBox(
+                          width: 24,
+                          child: node.hasChildren
+                              ? AnimatedRotation(
+                                  turns: expanded ? 0.25 : 0.0,
+                                  duration: const Duration(milliseconds: 200),
+                                  curve: Curves.easeInOut,
+                                  child: Icon(
+                                    Icons.chevron_right,
+                                    size: 20,
+                                    color: scheme.onSurfaceVariant,
                                   ),
-                                  const SizedBox(width: 3),
-                                  Text(
-                                    _formatDate(node.dueDate!),
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: overdue
-                                          ? Colors.red
-                                          : theme.colorScheme.onSurfaceVariant,
-                                      fontSize: 11,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                )
+                              : null,
+                        ),
+                        // 状态标示：叶子任务点击循环切换；
+                        // 父任务的标示由子任务汇总进度决定（不可点击，子树操作用菜单）
+                        IconButton(
+                          icon: ScaleTransition(
+                            scale: _popScale,
+                            child: Icon(
+                              _statusIcon(),
+                              color: _statusColor(theme),
+                              size: 20,
                             ),
-                            const SizedBox(width: 8),
-                          ],
-                          if (node.notes.isNotEmpty)
-                            Expanded(
-                              child: Text(
-                                node.notes,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          tooltip: node.hasChildren
+                              ? '状态由子任务进度决定（当前 '
+                                  '${node.progress.toStringAsFixed(0)}%）'
+                              : '当前：${node.status.label}（点击切换）',
+                          onPressed: node.hasChildren
+                              ? null
+                              : () {
+                                  _popController.forward(from: 0);
+                                  state.cycleStatus(node.id);
+                                },
+                        ),
+                        const SizedBox(width: 4),
+                        // 标题 + 截止日期 chip + 备注
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                node.title,
+                                style: theme.textTheme.bodyLarge?.copyWith(
+                                  decoration: done
+                                      ? TextDecoration.lineThrough
+                                      : null,
+                                  color: done
+                                      ? scheme.onSurfaceVariant
+                                      : null,
                                 ),
                                 overflow: TextOverflow.ellipsis,
                               ),
-                            ),
-                        ],
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              // 进度条 + 百分比
-              SizedBox(
-                width: 64,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
-                  child: LinearProgressIndicator(
-                    value: progress / 100,
-                    minHeight: 6,
-                    backgroundColor: theme.colorScheme.surfaceContainerHighest,
-                    color: done ? Colors.green : theme.colorScheme.primary,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              SizedBox(
-                width: 38,
-                child: Text(
-                  '${progress.toStringAsFixed(0)}%',
-                  style: theme.textTheme.labelSmall,
-                  textAlign: TextAlign.right,
-                ),
-              ),
-              const SizedBox(width: 4),
-              // ── 常用操作：直接显示的图标按钮 ──
-              IconButton(
-                icon: Icon(
-                  Icons.add,
-                  size: 18,
-                  color: theme.colorScheme.primary,
-                ),
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                tooltip: '添加子任务',
-                onPressed: () =>
-                    showTaskEditor(context, state: state, parentId: node.id),
-              ),
-              IconButton(
-                icon: Icon(
-                  Icons.edit_outlined,
-                  size: 18,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                tooltip: '编辑任务',
-                onPressed: () =>
-                    showTaskEditor(context, state: state, taskId: node.id),
-              ),
-              IconButton(
-                icon: Icon(
-                  Icons.delete_outline,
-                  size: 18,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                tooltip: '删除',
-                onPressed: () => _confirmDelete(context),
-              ),
-              // ── 低频操作保留菜单 ──
-              PopupMenuButton<String>(
-                tooltip: '更多操作',
-                iconSize: 20,
-                onSelected: (v) {
-                  switch (v) {
-                    case 'copy':
-                      state.copyTask(node.id);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            '已复制「${node.title}」及其子任务',
+                              if (node.dueDate != null || node.notes.isNotEmpty)
+                                Row(
+                                  children: [
+                                    if (node.dueDate != null) ...[
+                                      _dueChip(theme, overdue),
+                                      const SizedBox(width: 8),
+                                    ],
+                                    if (node.notes.isNotEmpty)
+                                      Expanded(
+                                        child: Text(
+                                          node.notes,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                            ],
                           ),
-                          duration: const Duration(seconds: 2),
                         ),
-                      );
-                    case 'pastechild':
-                      state.pasteAsChild(node.id);
-                    case 'pasteafter':
-                      state.pasteAfter(node.id);
-                    case 'up':
-                      state.moveTask(node.id, -1);
-                    case 'down':
-                      state.moveTask(node.id, 1);
-                    case 'done':
-                      state.setSubtreeStatus(node.id, TaskStatus.done);
-                    case 'reopen':
-                      state.setSubtreeStatus(node.id, TaskStatus.todo);
-                  }
-                },
-                itemBuilder: (ctx) => [
-                  const PopupMenuItem(value: 'copy', child: Text('复制任务')),
-                  if (state.hasClipboard) ...[
-                    const PopupMenuItem(
-                      value: 'pastechild',
-                      child: Text('粘贴为子任务'),
+                        const SizedBox(width: 8),
+                        // ── 常用操作：直接显示的粗边框方形按钮（间距 4 对齐顶栏）──
+                        _brutalIconButton(
+                          theme,
+                          icon: Icons.add,
+                          iconColor: scheme.primary,
+                          tooltip: '添加子任务',
+                          onPressed: () => showTaskEditor(
+                            context,
+                            state: state,
+                            parentId: node.id,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        _brutalIconButton(
+                          theme,
+                          icon: Icons.edit_outlined,
+                          iconColor: scheme.onSurfaceVariant,
+                          tooltip: '编辑任务',
+                          onPressed: () => showTaskEditor(
+                            context,
+                            state: state,
+                            taskId: node.id,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        // ── 低频操作：「⋯」菜单 ──
+                        PopupMenuButton<String>(
+                          tooltip: '更多操作',
+                          icon: Icon(
+                            Icons.more_horiz,
+                            size: 20,
+                            color: scheme.onSurface,
+                          ),
+                          style: IconButton.styleFrom(
+                            padding: EdgeInsets.zero,
+                            minimumSize: const Size(44, 44),
+                            hoverColor: scheme.primaryContainer
+                                .withValues(alpha: 0.5),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              side: BorderSide(color: ink, width: 2),
+                            ),
+                          ),
+                          onSelected: (v) {
+                            switch (v) {
+                              case 'copy':
+                                state.copyTask(node.id);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      '已复制「${node.title}」及其子任务',
+                                    ),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                              case 'pastechild':
+                                state.pasteAsChild(node.id);
+                              case 'pasteafter':
+                                state.pasteAfter(node.id);
+                              case 'up':
+                                state.moveTask(node.id, -1);
+                              case 'down':
+                                state.moveTask(node.id, 1);
+                              case 'done':
+                                state.setSubtreeStatus(
+                                  node.id,
+                                  TaskStatus.done,
+                                );
+                              case 'reopen':
+                                state.setSubtreeStatus(
+                                  node.id,
+                                  TaskStatus.todo,
+                                );
+                              case 'delete':
+                                _confirmDelete(context);
+                            }
+                          },
+                          itemBuilder: (ctx) => [
+                            const PopupMenuItem(
+                              value: 'copy',
+                              child: Text('复制任务'),
+                            ),
+                            if (state.hasClipboard) ...[
+                              const PopupMenuItem(
+                                value: 'pastechild',
+                                child: Text('粘贴为子任务'),
+                              ),
+                              const PopupMenuItem(
+                                value: 'pasteafter',
+                                child: Text('粘贴到此任务之后'),
+                              ),
+                            ],
+                            const PopupMenuItem(
+                              value: 'up',
+                              child: Text('上移'),
+                            ),
+                            const PopupMenuItem(
+                              value: 'down',
+                              child: Text('下移'),
+                            ),
+                            if (!done)
+                              const PopupMenuItem(
+                                value: 'done',
+                                child: Text('标记整棵子树完成'),
+                              ),
+                            if (done)
+                              const PopupMenuItem(
+                                value: 'reopen',
+                                child: Text('重新打开子树'),
+                              ),
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text(
+                                '删除任务',
+                                style: TextStyle(
+                                  color: scheme.error,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                    const PopupMenuItem(
-                      value: 'pasteafter',
-                      child: Text('粘贴到此任务之后'),
-                    ),
-                  ],
-                  const PopupMenuItem(value: 'up', child: Text('上移')),
-                  const PopupMenuItem(value: 'down', child: Text('下移')),
-                  if (!done)
-                    const PopupMenuItem(value: 'done', child: Text('标记整棵子树完成')),
-                  if (done)
-                    const PopupMenuItem(value: 'reopen', child: Text('重新打开子树')),
+                  ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -594,9 +684,9 @@ class _TreeGuidePainter extends CustomPainter {
   final List<bool> notLast;
   final Color color;
 
-  /// 单元宽度（与列表视图缩进一致）与线宽
+  /// 单元宽度（与列表视图缩进一致）与线宽（粗野主义加粗）
   static const double cellWidth = 22;
-  static const double lineWidth = 2;
+  static const double lineWidth = 2.5;
 
   @override
   void paint(Canvas canvas, Size size) {

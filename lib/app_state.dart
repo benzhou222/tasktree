@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import 'accent_schemes.dart';
 import 'models.dart';
 import 'storage.dart';
 
@@ -16,12 +18,16 @@ class AppState extends ChangeNotifier {
   String _filter = '';
   final Set<String> _expanded = <String>{};
   Timer? _saveTimer;
+  bool _disposed = false;
 
   bool get loading => _loading;
   List<Project> get projects => List.unmodifiable(_data.projects);
 
   /// 最近一次数据加载的错误信息（null = 正常）
   String? get loadError => _storage.loadError;
+
+  /// 最近一次保存失败的错误信息（null = 正常）；界面应提示用户
+  String? saveError;
   String? get currentProjectId => _currentProjectId;
   String get filter => _filter;
   Set<String> get expanded => _expanded;
@@ -47,6 +53,7 @@ class AppState extends ChangeNotifier {
     flushPendingSave();
     _saveTimer?.cancel();
     _saveTimer = null;
+    _disposed = true;
     super.dispose();
   }
 
@@ -54,9 +61,7 @@ class AppState extends ChangeNotifier {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 400), () {
       _saveTimer = null;
-      _storage.save(_data).catchError((Object e) {
-        debugPrint('TaskTree: 保存失败: $e');
-      });
+      _save();
     });
   }
 
@@ -68,9 +73,26 @@ class AppState extends ChangeNotifier {
     if (timer == null) return;
     timer.cancel();
     _saveTimer = null;
-    _storage.save(_data).catchError((Object e) {
-      debugPrint('TaskTree: 保存失败: $e');
-    });
+    _save();
+  }
+
+  /// 执行保存并记录成败：失败置 [saveError]（界面提示），成功清除
+  void _save() {
+    _storage.save(_data).then(
+      (_) {
+        if (_disposed) return;
+        if (saveError != null) {
+          saveError = null;
+          notifyListeners();
+        }
+      },
+      onError: (Object e) {
+        if (_disposed) return;
+        saveError = '保存失败：$e';
+        debugPrint('TaskTree: $saveError');
+        notifyListeners();
+      },
+    );
   }
 
   // ---------- 项目 ----------
@@ -95,6 +117,7 @@ class AppState extends ChangeNotifier {
   }
 
   void deleteProject(String id) {
+    _snapshotForUndo();
     _data.projects.removeWhere((p) => p.id == id);
     if (_currentProjectId == id) _currentProjectId = null;
     notifyListeners();
@@ -184,6 +207,7 @@ class AppState extends ChangeNotifier {
   void deleteTask(String id) {
     final loc = _locate(id);
     if (loc == null) return;
+    _snapshotForUndo();
     // 删除前收集整棵子树的 id，删除后一并清理展开状态（避免残留）
     final subtreeIds = <String>{};
     _collectSubtreeIds(loc.node, subtreeIds);
@@ -392,6 +416,67 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  // ---------- 撤销 ----------
+
+  /// 删除前的全量数据快照（JSON 深拷贝）；null = 无可撤销的删除。
+  /// 单层撤销：只保留最近一次删除前的状态。
+  AppData? _undoSnapshot;
+
+  /// 是否有可撤销的删除（界面据此提供撤销入口）
+  bool get hasUndo => _undoSnapshot != null;
+
+  /// 删除操作前记录快照（经 JSON 序列化实现深拷贝）
+  void _snapshotForUndo() {
+    _undoSnapshot = AppData.fromJson(
+      jsonDecode(jsonEncode(_data.toJson())) as Map<String, dynamic>,
+    );
+  }
+
+  /// 撤销最近一次删除：恢复到删除前的快照
+  void performUndo() {
+    final snap = _undoSnapshot;
+    if (snap == null) return;
+    _undoSnapshot = null;
+    _data = snap;
+    _clipboard = null;
+    notifyListeners();
+    _scheduleSave();
+  }
+
+  // ---------- 数据导出/导入 ----------
+
+  /// 导出为带缩进的 JSON（供用户备份/迁移）
+  String exportJson() =>
+      const JsonEncoder.withIndent('  ').convert(_data.toJson());
+
+  /// 导出文件写入（路径由文件选择对话框给出）
+  Future<void> writeExportFile(String path, String content) =>
+      _storage.writeTextFile(path, content);
+
+  /// 导入文件读取（路径由文件选择对话框给出）
+  Future<String> readImportFile(String path) =>
+      _storage.readTextFile(path);
+
+  /// 导入 JSON 数据：解析/校验失败返回 false 且不改动当前数据。
+  ///
+  /// 成功后重置会话态（当前项目/过滤/展开/剪贴板），避免残留引用。
+  bool importJson(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return false;
+      _data = AppData.fromJson(decoded);
+    } catch (_) {
+      return false;
+    }
+    _currentProjectId = null;
+    _filter = '';
+    _expanded.clear();
+    _clipboard = null;
+    notifyListeners();
+    _scheduleSave();
+    return true;
+  }
+
   /// 数据存储位置说明（用于界面提示）
   Future<String?> storageLocation() => _storage.describeLocation();
 
@@ -413,6 +498,26 @@ class AppState extends ChangeNotifier {
   void setViewMode(TaskViewMode mode) {
     if (_data.viewMode == mode) return;
     _data.viewMode = mode;
+    notifyListeners();
+    _scheduleSave();
+  }
+
+  /// 强调色配色方案（用户可选）
+  AccentPalette get accentPalette => _data.accentPalette;
+
+  void setAccentPalette(AccentPalette palette) {
+    if (_data.accentPalette == palette) return;
+    _data.accentPalette = palette;
+    notifyListeners();
+    _scheduleSave();
+  }
+
+  /// 背景基调（暖纸/冷调/纯黑，用户可选）
+  BaseTone get baseTone => _data.baseTone;
+
+  void setBaseTone(BaseTone tone) {
+    if (_data.baseTone == tone) return;
+    _data.baseTone = tone;
     notifyListeners();
     _scheduleSave();
   }

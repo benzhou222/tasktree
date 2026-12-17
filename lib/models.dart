@@ -1,5 +1,7 @@
 import 'package:uuid/uuid.dart';
 
+import 'accent_schemes.dart';
+
 const Uuid _uuid = Uuid();
 
 /// 任务状态
@@ -272,6 +274,8 @@ class AppData {
     List<Project>? projects,
     this.themeMode = ThemePreference.system,
     this.viewMode = TaskViewMode.list,
+    this.accentPalette = AccentPalette.pastel,
+    this.baseTone = BaseTone.warm,
   }) : projects = projects ?? [];
 
   int version;
@@ -283,6 +287,12 @@ class AppData {
   /// 任务视图模式（列表平铺 / 树状连接线）
   TaskViewMode viewMode;
 
+  /// 强调色配色方案（用户可选）
+  AccentPalette accentPalette;
+
+  /// 背景基调（暖纸/冷调/纯黑，用户可选）
+  BaseTone baseTone;
+
   factory AppData.empty() => AppData();
 
   Map<String, dynamic> toJson() => {
@@ -290,15 +300,16 @@ class AppData {
         'projects': projects.map((p) => p.toJson()).toList(),
         'themeMode': themeMode.name,
         'viewMode': viewMode.name,
+        'accentPalette': accentPalette.name,
+        'baseTone': baseTone.name,
       };
 
   factory AppData.fromJson(Map<String, dynamic> json) {
     return AppData(
       version: (json['version'] as int?) ?? 1,
-      projects: (json['projects'] as List?)
-              ?.map((p) => Project.fromJson(p as Map<String, dynamic>))
-              .toList() ??
-          [],
+      projects: ((json['projects'] as List?) ?? const [])
+          .map((e) => Project.fromJson(e as Map<String, dynamic>))
+          .toList(),
       themeMode: ThemePreference.values.firstWhere(
         (e) => e.name == json['themeMode'],
         orElse: () => ThemePreference.system,
@@ -306,6 +317,14 @@ class AppData {
       viewMode: TaskViewMode.values.firstWhere(
         (e) => e.name == json['viewMode'],
         orElse: () => TaskViewMode.list,
+      ),
+      accentPalette: AccentPalette.values.firstWhere(
+        (e) => e.name == json['accentPalette'],
+        orElse: () => AccentPalette.pastel,
+      ),
+      baseTone: BaseTone.values.firstWhere(
+        (e) => e.name == json['baseTone'],
+        orElse: () => BaseTone.warm,
       ),
     );
   }
