@@ -11,13 +11,30 @@ extension TaskStatusX on TaskStatus {
   String get label {
     switch (this) {
       case TaskStatus.todo:
-        return '待办';
+        return '待处理';
       case TaskStatus.doing:
         return '进行中';
       case TaskStatus.done:
         return '已完成';
     }
   }
+
+  /// 状态对应的规范进度值（待处理=0 / 进行中=50 / 已完成=100）
+  double get progress => switch (this) {
+        TaskStatus.todo => 0,
+        TaskStatus.doing => 50,
+        TaskStatus.done => 100,
+      };
+}
+
+/// 由进度派生任务状态：0 = 待处理，100 = 已完成，1–99 = 进行中。
+///
+/// 100 的判定与 [TaskNode.isEffectivelyDone] 保持一致的容差，
+/// 避免浮点汇总误差（如 99.999…）导致"进度已满却仍显示进行中"。
+TaskStatus statusFromProgress(double progress) {
+  if (progress >= 99.95) return TaskStatus.done;
+  if (progress <= 0) return TaskStatus.todo;
+  return TaskStatus.doing;
 }
 
 /// 截止日期是否已逾期（按日期粒度比较：今天截止不算逾期）。
@@ -32,18 +49,21 @@ bool isOverdue(DateTime? dueDate, {DateTime? now}) {
 }
 
 /// 树节点：一个任务，可以无限嵌套子任务。
+///
+/// 进度是唯一输入：状态（[status]）完全由进度派生——
+/// 0 = 待处理，1–99 = 进行中，100 = 已完成。
 class TaskNode {
   TaskNode({
     String? id,
     required this.title,
     this.notes = '',
-    this.status = TaskStatus.todo,
-    this.manualProgress,
+    double progress = 0,
     this.dueDate,
     List<TaskNode>? children,
     DateTime? createdAt,
     DateTime? updatedAt,
   })  : id = id ?? _uuid.v4(),
+        _progress = progress.clamp(0.0, 100.0).toDouble(),
         children = children ?? [],
         createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? DateTime.now();
@@ -51,10 +71,7 @@ class TaskNode {
   final String id;
   String title;
   String notes;
-  TaskStatus status;
-
-  /// 手动进度（0-100）。仅对叶子任务生效；为 null 时按状态推导。
-  int? manualProgress;
+  double _progress;
   DateTime? dueDate;
   List<TaskNode> children;
   final DateTime createdAt;
@@ -63,25 +80,23 @@ class TaskNode {
   bool get hasChildren => children.isNotEmpty;
 
   /// 进度（0-100）：
-  /// - 有子任务：自动汇总 = 子任务进度的平均值
-  /// - 叶子任务：手动进度优先（已完成状态除外），否则按状态推导
+  /// - 有子任务：只读，自动汇总 = 子任务进度的平均值
+  /// - 叶子任务：存储值，可由用户直接设置（0-100）
   double get progress {
     if (children.isNotEmpty) {
       final sum = children.fold<double>(0, (acc, c) => acc + c.progress);
       return sum / children.length;
     }
-    if (manualProgress != null && status != TaskStatus.done) {
-      return manualProgress!.clamp(0, 100).toDouble();
-    }
-    switch (status) {
-      case TaskStatus.todo:
-        return 0;
-      case TaskStatus.doing:
-        return 50;
-      case TaskStatus.done:
-        return 100;
-    }
+    return _progress;
   }
+
+  /// 设置进度（仅叶子任务有意义；父任务的汇总值不受此影响）。
+  set progress(double value) {
+    _progress = value.clamp(0.0, 100.0).toDouble();
+  }
+
+  /// 状态：完全由进度派生（0 = 待处理，1–99 = 进行中，100 = 已完成）
+  TaskStatus get status => statusFromProgress(progress);
 
   /// 是否视为完成（进度到达 100%）
   bool get isEffectivelyDone => progress >= 99.95;
@@ -114,12 +129,11 @@ class TaskNode {
     return null;
   }
 
-  /// 递归把整棵子树设置为指定状态（清除手动进度，由状态驱动）
-  void applySubtreeStatus(TaskStatus status) {
-    status = this.status = status;
-    manualProgress = null;
+  /// 递归把整棵子树的进度设置为指定值（父任务按子任务汇总，设置值会被忽略）
+  void applySubtreeProgress(double progress) {
+    this.progress = progress;
     for (final child in children) {
-      child.applySubtreeStatus(status);
+      child.applySubtreeProgress(progress);
     }
     updatedAt = DateTime.now();
   }
@@ -132,8 +146,7 @@ class TaskNode {
     final copy = TaskNode(
       title: title,
       notes: notes,
-      status: status,
-      manualProgress: manualProgress,
+      progress: _progress,
       dueDate: dueDate,
       createdAt: createdAt,
       updatedAt: updatedAt,
@@ -146,8 +159,7 @@ class TaskNode {
         'id': id,
         'title': title,
         'notes': notes,
-        'status': status.name,
-        'manualProgress': manualProgress,
+        'progress': progress,
         'dueDate': dueDate?.toIso8601String(),
         'children': children.map((c) => c.toJson()).toList(),
         'createdAt': createdAt.toIso8601String(),
@@ -155,24 +167,37 @@ class TaskNode {
       };
 
   factory TaskNode.fromJson(Map<String, dynamic> json) {
+    // 宽容解析：手工编辑的 JSON 里数字可能带小数点；
+    // 日期字段非字符串时按解析失败处理（字段置 null），不让整个文件报废
+    double progress;
+    if (json.containsKey('progress')) {
+      progress = (json['progress'] as num?)?.toDouble() ?? 0;
+    } else {
+      // 旧格式迁移（status + manualProgress）：精确复刻旧版 progress 语义——
+      // 手动进度优先（已完成状态除外），否则按状态推导
+      final status = TaskStatus.values.firstWhere(
+        (e) => e.name == json['status'],
+        orElse: () => TaskStatus.todo,
+      );
+      final manual = (json['manualProgress'] as num?)?.toDouble();
+      progress = (manual != null && status != TaskStatus.done)
+          ? manual.clamp(0.0, 100.0).toDouble()
+          : status.progress;
+    }
     return TaskNode(
       id: json['id'] as String?,
       title: (json['title'] as String?) ?? '',
       notes: (json['notes'] as String?) ?? '',
-      status: TaskStatus.values.firstWhere(
-        (e) => e.name == json['status'],
-        orElse: () => TaskStatus.todo,
-      ),
-      manualProgress: json['manualProgress'] as int?,
+      progress: progress,
       dueDate: json['dueDate'] == null
           ? null
-          : DateTime.tryParse(json['dueDate'] as String),
+          : DateTime.tryParse(json['dueDate'].toString()),
       children: (json['children'] as List?)
               ?.map((c) => TaskNode.fromJson(c as Map<String, dynamic>))
               .toList() ??
           [],
-      createdAt: DateTime.tryParse((json['createdAt'] as String?) ?? ''),
-      updatedAt: DateTime.tryParse((json['updatedAt'] as String?) ?? ''),
+      createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? ''),
+      updatedAt: DateTime.tryParse(json['updatedAt']?.toString() ?? ''),
     );
   }
 }
@@ -290,7 +315,7 @@ class AppData {
   /// 强调色配色方案（用户可选）
   AccentPalette accentPalette;
 
-  /// 背景基调（暖纸/冷调/纯黑，用户可选）
+  /// 背景基调（暖调/冷调/纯调，用户可选）
   BaseTone baseTone;
 
   factory AppData.empty() => AppData();
@@ -306,7 +331,7 @@ class AppData {
 
   factory AppData.fromJson(Map<String, dynamic> json) {
     return AppData(
-      version: (json['version'] as int?) ?? 1,
+      version: (json['version'] as num?)?.toInt() ?? 1,
       projects: ((json['projects'] as List?) ?? const [])
           .map((e) => Project.fromJson(e as Map<String, dynamic>))
           .toList(),

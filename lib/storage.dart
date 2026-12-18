@@ -45,7 +45,17 @@ class StorageService {
         }
       }
       final file = await dataFile();
-      if (!await file.exists()) return AppData.empty();
+      final bak = File('${file.path}.bak');
+      if (!await file.exists()) {
+        // 主文件缺失（可能是上次保存中途崩溃）：尝试从 .bak 恢复上一次保存
+        if (await bak.exists()) {
+          debugPrint('TaskTree: 主数据文件缺失，尝试从 .bak 恢复');
+          try {
+            await bak.rename(file.path);
+          } catch (_) {}
+        }
+        if (!await file.exists()) return AppData.empty();
+      }
       final raw = await file.readAsString();
       if (raw.trim().isEmpty) return AppData.empty();
       try {
@@ -72,8 +82,30 @@ class StorageService {
     return '${file.path}.corrupt-$stamp';
   }
 
-  /// 原子写入：先写临时文件再改名覆盖，避免写入过程中崩溃导致目标文件截断损坏。
-  Future<void> save(AppData data) async {
+  /// 保存队列：串行化写入，避免并发保存争用同一个 .tmp 文件
+  Future<void> _saveQueue = Future<void>.value();
+
+  Future<void> save(AppData data) {
+    final run = _saveQueue.then(
+      (_) => _saveToFile(data),
+      onError: (_) => _saveToFile(data),
+    );
+    // 队列自身吞掉错误，保证后续保存不被上一次失败卡死
+    _saveQueue = run.then(
+      (_) {},
+      onError: (_) {},
+    );
+    return run;
+  }
+
+  /// 原子写入：先写临时文件，再经 .bak 中转覆盖目标文件。
+  ///
+  /// Windows 上 rename 不能覆盖已存在文件，若直接 delete+rename，
+  /// 两步之间会留下"目标文件不存在"的丢失窗口。现在先把旧文件改名为
+  /// .bak 再写入新文件：
+  /// - rename 失败 → 用 .bak 恢复原路径，数据不丢；
+  /// - 进程中途崩溃 → 下次 [load] 发现主文件缺失时从 .bak 恢复。
+  Future<void> _saveToFile(AppData data) async {
     final json = jsonEncode(data.toJson());
     if (kIsWeb) {
       final prefs = await SharedPreferences.getInstance();
@@ -82,10 +114,29 @@ class StorageService {
     }
     final file = await dataFile();
     final tmp = File('${file.path}.tmp');
+    final bak = File('${file.path}.bak');
     await tmp.writeAsString(json, flush: true);
-    // Windows 上 rename 不能覆盖已存在的文件，先删旧文件再改名
-    if (await file.exists()) await file.delete();
-    await tmp.rename(file.path);
+    try {
+      if (await file.exists()) {
+        if (await bak.exists()) await bak.delete();
+        await file.rename(bak.path);
+      }
+      await tmp.rename(file.path);
+    } catch (e) {
+      // 改名失败：尽量用 .bak 恢复原路径，并清理临时文件
+      if (!await file.exists() && await bak.exists()) {
+        try {
+          await bak.rename(file.path);
+        } catch (_) {}
+      }
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+    try {
+      if (await bak.exists()) await bak.delete();
+    } catch (_) {}
   }
 
   /// 写入任意路径的文本文件（导出备份用）

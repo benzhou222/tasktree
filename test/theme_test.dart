@@ -43,7 +43,7 @@ void main() {
       pid,
       parentId: parent.id,
       title: '子任务',
-      status: TaskStatus.doing,
+      progress: 50,
     );
     await tester.pump(const Duration(milliseconds: 400));
 

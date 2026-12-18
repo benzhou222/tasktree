@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasktree/app_state.dart';
 import 'package:tasktree/models.dart';
+import 'package:tasktree/motion.dart';
 import 'package:tasktree/screens/home_screen.dart';
 import 'package:tasktree/screens/project_screen.dart';
+import 'package:tasktree/screens/task_editor.dart';
 import 'package:tasktree/screens/task_tile.dart';
 import 'package:tasktree/storage.dart';
 
@@ -26,6 +28,17 @@ Widget _wrapWithState(AppState state) => ListenableBuilder(
         : ProjectScreen(state: state),
   ),
 );
+
+/// 各任务行树状连接线层（AnimatedOpacity）的当前目标透明度。
+/// 连接线层常驻（列表视图时全透明），随视图切换淡入/淡出。
+Iterable<double> _treeGuideOpacities(WidgetTester tester) => tester
+    .widgetList<AnimatedOpacity>(
+      find.ancestor(
+        of: find.byKey(kTreeGuideKey),
+        matching: find.byType(AnimatedOpacity),
+      ),
+    )
+    .map((w) => w.opacity);
 
 /// 长按 [fromId] 任务行并拖放到 [toId] 任务行上。
 /// [dyFraction] 为落点在目标行高度上的相对位置（0=顶部，1=底部）：
@@ -182,6 +195,173 @@ void main() {
     });
   });
 
+  group('任务行点击行为', () {
+    // 注意：用 _wrapWithState 包装（含 ListenableBuilder），
+    // 状态变化才会驱动重建——与 main.dart 顶层结构一致
+    testWidgets('点击叶子任务行直接进入编辑页（占满屏幕）', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '叶子任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.tap(find.text('叶子任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑任务'), findsOneWidget); // 对话框标题
+
+      // 编辑页占满屏幕：测试屏 800×600，对话框四周留 12px 边距
+      final surface = tester.getSize(find.byKey(kTaskEditorSurfaceKey));
+      expect(surface.width, closeTo(776, 2));
+      expect(surface.height, closeTo(576, 2));
+
+      // 取消关闭对话框
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑任务'), findsNothing);
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+
+    testWidgets('点击父任务行仍为展开/折叠（不进编辑页）', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      final parent = state.addTask(pid, title: '父任务');
+      state.addTask(pid, parentId: parent.id, title: '子任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.pumpAndSettle();
+      // addTask 自动展开父任务 → 子任务行可见
+      expect(find.text('子任务'), findsOneWidget);
+
+      // 点击父任务行 → 折叠，编辑页不出现
+      await tester.tap(find.text('父任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsNothing);
+      expect(find.text('编辑任务'), findsNothing);
+
+      // 再点 → 重新展开
+      await tester.tap(find.text('父任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+
+    testWidgets('编辑页标题为空时保存按钮禁用，输入后恢复', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.tap(find.text('任务'));
+      await tester.pumpAndSettle();
+
+      FilledButton saveButton() =>
+          tester.widget<FilledButton>(find.widgetWithText(FilledButton, '保存'));
+
+      // 清空标题 → 保存禁用
+      await tester.enterText(find.byType(TextField).first, '');
+      await tester.pump();
+      expect(saveButton().onPressed, isNull);
+
+      // 输入标题 → 恢复可用；保存后行标题更新
+      await tester.enterText(find.byType(TextField).first, '新标题');
+      await tester.pump();
+      expect(saveButton().onPressed, isNotNull);
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.text('新标题'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+  });
+
+  group('编辑页宽屏布局', () {
+    testWidgets('双栏各自上下居中：左右列垂直中心重合', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '叶子任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.tap(find.text('叶子任务'));
+      await tester.pumpAndSettle();
+
+      // 测试屏 800×600 → 宽屏双栏；全部限定在对话框内查找
+      final dialog = find.byType(Dialog);
+      final titleRect = tester.getRect(find.ancestor(
+        of: find.descendant(of: dialog, matching: find.text('任务标题')),
+        matching: find.byType(TextField),
+      ));
+      final notesRect = tester.getRect(find.ancestor(
+        of: find.descendant(of: dialog, matching: find.text('备注（可选）')),
+        matching: find.byType(TextField),
+      ));
+      final progressTop =
+          tester.getRect(find.descendant(of: dialog, matching: find.text('进度')))
+              .top;
+      final dueBottom = tester
+          .getRect(find.descendant(
+            of: dialog,
+            matching: find.widgetWithText(OutlinedButton, '设置截止日期'),
+          ))
+          .bottom;
+
+      // 两栏均取自然高度、在 Row 内垂直居中 → 垂直中心重合
+      final leftCenter = (titleRect.top + notesRect.bottom) / 2;
+      final rightCenter = (progressTop + dueBottom) / 2;
+      expect(leftCenter, closeTo(rightCenter, 0.5));
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+  });
+
+  group('删除流程', () {
+    testWidgets('确认删除后任务消失并出现撤销 SnackBar（对话框退场 + 行退场）',
+        (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '任务A');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.pumpAndSettle();
+
+      // 行菜单 → 删除任务 → 确认对话框
+      await tester.tap(find.byTooltip('更多操作').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除任务'));
+      await tester.pumpAndSettle();
+
+      // 点「删除」：对话框退场 + 行退场（收拢+淡出）均为有限时长动画，
+      // settle 走完整个编排：对话框退场 → 行退场 → 删除 → SnackBar
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(find.text('任务A'), findsNothing);
+      expect(find.textContaining('已删除'), findsOneWidget);
+
+      // 冲刷：SnackBar 自动消失（5s）+ 自动保存防抖（400ms）
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+    });
+  });
+
   group('任务行菜单', () {
     testWidgets('上移/下移同级任务', (tester) async {
       final state = AppState(storage: _NoOpStorage());
@@ -284,7 +464,7 @@ void main() {
         pid,
         parentId: p.id,
         title: 'c-done',
-        status: TaskStatus.done,
+        progress: 100,
       );
       final cTodo = state.addTask(pid, parentId: p.id, title: 'c-todo');
       await tester.pump(const Duration(milliseconds: 400));
@@ -325,8 +505,8 @@ void main() {
       final pid = state.projects.single.id;
       final p = state.addTask(pid, title: 'p');
       state.addTask(pid, parentId: p.id, title: 'c1');
-      // 手动把父任务自身状态设为已完成（旧逻辑会据此显示完成图标）
-      state.updateTask(p.id, title: 'p', notes: '', status: TaskStatus.done);
+      // 把父任务自身进度设为 100（父任务 setter 被忽略，显示跟随子任务汇总）
+      state.updateTask(p.id, title: 'p', notes: '', progress: 100);
       await tester.pump(const Duration(milliseconds: 400));
       state.openProject(pid);
 
@@ -367,20 +547,214 @@ void main() {
 
       await tester.pumpWidget(_wrapWithState(state));
 
-      // 默认列表视图：无连接线绘制层
-      expect(find.byKey(kTreeGuideKey), findsNothing);
+      // 默认列表视图：连接线层常驻但全透明（淡出态）
+      expect(find.byKey(kTreeGuideKey), findsNWidgets(2));
+      expect(_treeGuideOpacities(tester), everyElement(0.0));
 
-      // 切换到树状视图 → 每行（父 + 子）都有连接线绘制层
+      // 切换到树状视图 → 每行（父 + 子）连接线层淡入至全不透明
       await tester.tap(find.byTooltip('切换为树状视图'));
       await tester.pumpAndSettle();
       expect(find.byKey(kTreeGuideKey), findsNWidgets(2));
+      expect(_treeGuideOpacities(tester), everyElement(1.0));
 
-      // 切换回列表视图 → 连接线消失
+      // 切换回列表视图 → 连接线层淡出至全透明
       await tester.tap(find.byTooltip('切换为列表视图'));
       await tester.pumpAndSettle();
-      expect(find.byKey(kTreeGuideKey), findsNothing);
+      expect(find.byKey(kTreeGuideKey), findsNWidgets(2));
+      expect(_treeGuideOpacities(tester), everyElement(0.0));
 
       // 冲刷视图切换触发的自动保存 Timer（400ms 防抖）
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+  });
+
+  group('顶部统计栏位展开/折叠点击', () {
+    testWidgets('点击顶部统计栏位（进度条/统计文字）在全部展开与全部折叠间切换',
+        (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      final p = state.addTask(pid, title: '父任务');
+      state.addTask(pid, parentId: p.id, title: '子任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.pumpAndSettle();
+
+      // addTask 自动展开父任务 → 已全展开：进度栏提示折叠
+      expect(find.text('子任务'), findsOneWidget);
+      expect(find.byTooltip('全部折叠'), findsOneWidget);
+
+      // 点击进度栏 → 全部折叠：子任务隐藏，提示变为展开
+      await tester.tap(find.byTooltip('全部折叠'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsNothing);
+      expect(find.byTooltip('全部展开'), findsOneWidget);
+
+      // 再点 → 全部展开
+      await tester.tap(find.byTooltip('全部展开'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsOneWidget);
+      expect(find.byTooltip('全部折叠'), findsOneWidget);
+
+      // 点击统计文字区域（统计栏位整体响应）同样切换
+      await tester.tap(find.textContaining('个任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsNothing);
+      await tester.tap(find.textContaining('个任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsOneWidget);
+
+      // 进度条上方空白区（统计栏位内边距带）同样响应点击
+      final tapAboveBar = tester
+              .getRect(find.byType(LinearProgressIndicator))
+              .center -
+          const Offset(0, 12);
+      await tester.tapAt(tapAboveBar);
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsNothing);
+      await tester.tapAt(tapAboveBar);
+      await tester.pumpAndSettle();
+      expect(find.text('子任务'), findsOneWidget);
+    });
+  });
+
+  group('动效', () {
+    testWidgets('任务行进场：打开项目后播放一次，settle 后完全可见',
+        (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '任务A');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      // 进场动画进行中（200ms）：行尚未完全不透明
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        tester.widget<Opacity>(find.byKey(kRowEnterKey).first).opacity,
+        lessThan(1.0),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('任务A'), findsOneWidget);
+      // 进场动画结束：完全不透明
+      expect(
+        tester.widget<Opacity>(find.byKey(kRowEnterKey).first).opacity,
+        1.0,
+      );
+      // 冲刷自动保存 Timer（400ms 防抖）
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+
+    testWidgets('进度条填充补间：进度变化后补间到目标值', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      final task = state.addTask(pid, title: '任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.pumpAndSettle();
+
+      final bar = find.byType(LinearProgressIndicator);
+      // 初始待办 → 进度 0%
+      expect(tester.widget<LinearProgressIndicator>(bar).value, 0.0);
+
+      // 待办 → 进行中：进度 0% → 50%，进度条补间推进（非瞬变）
+      state.cycleStatus(task.id);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        tester.widget<LinearProgressIndicator>(bar).value,
+        lessThan(0.5),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<LinearProgressIndicator>(bar).value,
+        closeTo(0.5, 0.001),
+      );
+      // 冲刷自动保存 Timer（400ms 防抖）
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+
+    testWidgets('对话框进场 pop：settle 后对话框完整可见可操作',
+        (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '叶子任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.pumpAndSettle();
+
+      // 点击叶子任务行 → 编辑对话框进场（pop：opacity 0→1 + scale 0.94→1）
+      await tester.tap(find.text('叶子任务'));
+      await tester.pump();
+      final popScale = find.descendant(
+        of: find.byType(PopIn),
+        matching: find.byType(ScaleTransition),
+      );
+      expect(
+        tester.widget<ScaleTransition>(popScale).animation.value,
+        lessThan(1.0),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('编辑任务'), findsOneWidget);
+      expect(tester.widget<ScaleTransition>(popScale).animation.value, 1.0);
+
+      // 取消关闭对话框
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑任务'), findsNothing);
+      // 冲刷自动保存 Timer（400ms 防抖）
+      await tester.pump(const Duration(milliseconds: 400));
+    });
+
+    testWidgets('状态 chip 选中时左右扩张动效：补间到加宽终态', (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '任务');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      await tester.pumpWidget(_wrapWithState(state));
+      await tester.tap(find.text('任务'));
+      await tester.pumpAndSettle();
+
+      final todo = find.widgetWithText(ChoiceChip, '待处理');
+      final doing = find.widgetWithText(ChoiceChip, '进行中');
+      // 初始：待处理选中（扩张态）、进行中未选中（基础宽）
+      final baseWidth = tester.getSize(doing).width;
+      final expandedWidth = tester.getSize(todo).width;
+      expect(expandedWidth, greaterThan(baseWidth));
+
+      // 点击进行中 → 扩张补间开始（60ms 时处于中间态，非瞬变）
+      await tester.tap(doing);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      final midWidth = tester.getSize(doing).width;
+      expect(midWidth, greaterThan(baseWidth));
+      expect(midWidth, lessThan(expandedWidth));
+
+      await tester.pumpAndSettle();
+      // settle：进行中达扩张宽，待处理收回基础宽
+      expect(tester.getSize(doing).width, closeTo(expandedWidth, 0.5));
+      expect(tester.getSize(todo).width, closeTo(baseWidth, 0.5));
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      // 冲刷自动保存 Timer（400ms 防抖）
       await tester.pump(const Duration(milliseconds: 400));
     });
   });

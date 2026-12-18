@@ -88,7 +88,10 @@ class _TaskTreeAppState extends State<TaskTreeApp>
       builder: (context, _) {
         // 保存失败显性提示（与加载错误同一入口）
         final saveErr = _state.saveError;
-        if (saveErr != null && saveErr != _lastSaveError) {
+        if (saveErr == null) {
+          // 保存成功：清除标记，下次失败（哪怕文案相同）仍能提示
+          _lastSaveError = null;
+        } else if (saveErr != _lastSaveError) {
           _lastSaveError = saveErr;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;

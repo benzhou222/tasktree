@@ -14,40 +14,44 @@ class _NoOpStorage extends StorageService {
 
 void main() {
   group('TaskNode 进度计算', () {
-    test('叶子任务：按状态推导进度', () {
-      expect(TaskNode(title: 'a', status: TaskStatus.todo).progress, 0);
-      expect(TaskNode(title: 'a', status: TaskStatus.doing).progress, 50);
-      expect(TaskNode(title: 'a', status: TaskStatus.done).progress, 100);
+    test('叶子任务：进度即状态来源（0=待办 / 1-99=进行中 / 100=已完成）', () {
+      expect(TaskNode(title: 'a').progress, 0);
+      expect(TaskNode(title: 'a').status, TaskStatus.todo);
+      expect(TaskNode(title: 'a', progress: 30).progress, 30);
+      expect(TaskNode(title: 'a', progress: 30).status, TaskStatus.doing);
+      expect(TaskNode(title: 'a', progress: 100).progress, 100);
+      expect(TaskNode(title: 'a', progress: 100).status, TaskStatus.done);
     });
 
-    test('叶子任务：手动进度优先于状态', () {
-      final n = TaskNode(
-        title: 'a',
-        status: TaskStatus.doing,
-        manualProgress: 30,
-      );
-      expect(n.progress, 30);
-      expect(n.isEffectivelyDone, false);
-    });
-
-    test('叶子任务：已完成状态忽略手动进度', () {
-      final n = TaskNode(
-        title: 'a',
-        status: TaskStatus.done,
-        manualProgress: 30,
-      );
+    test('叶子任务：进度越界自动钳制到 0-100', () {
+      expect(TaskNode(title: 'a', progress: -20).progress, 0);
+      expect(TaskNode(title: 'a', progress: 150).progress, 100);
+      final n = TaskNode(title: 'a');
+      n.progress = 200;
       expect(n.progress, 100);
-      expect(n.isEffectivelyDone, true);
+      n.progress = -5;
+      expect(n.progress, 0);
     });
 
-    test('父任务：进度 = 子任务进度平均值（自动汇总）', () {
+    test('状态完全由进度派生（statusFromProgress 容差与 isEffectivelyDone 一致）', () {
+      expect(statusFromProgress(0), TaskStatus.todo);
+      expect(statusFromProgress(0.5), TaskStatus.doing);
+      expect(statusFromProgress(99.94), TaskStatus.doing);
+      expect(statusFromProgress(99.95), TaskStatus.done);
+      expect(statusFromProgress(100), TaskStatus.done);
+    });
+
+    test('父任务：进度 = 子任务进度平均值（自动汇总，自身设置被忽略）', () {
       final parent = TaskNode(
         title: 'p',
         children: [
-          TaskNode(title: 'c1', status: TaskStatus.done), // 100
-          TaskNode(title: 'c2', status: TaskStatus.todo), // 0
+          TaskNode(title: 'c1', progress: 100), // 100
+          TaskNode(title: 'c2'), // 0
         ],
       );
+      expect(parent.progress, 50);
+      // 父任务设置进度不生效（汇总值由子任务决定）
+      parent.progress = 10;
       expect(parent.progress, 50);
     });
 
@@ -55,12 +59,12 @@ void main() {
       final tree = TaskNode(
         title: 'root',
         children: [
-          TaskNode(title: 'a', status: TaskStatus.done),
+          TaskNode(title: 'a', progress: 100),
           TaskNode(
             title: 'b',
             children: [
-              TaskNode(title: 'b1', status: TaskStatus.done),
-              TaskNode(title: 'b2', status: TaskStatus.todo),
+              TaskNode(title: 'b1', progress: 100),
+              TaskNode(title: 'b2'),
             ],
           ),
         ],
@@ -73,8 +77,8 @@ void main() {
       final parent = TaskNode(
         title: 'p',
         children: [
-          TaskNode(title: 'c1', status: TaskStatus.done),
-          TaskNode(title: 'c2', status: TaskStatus.done),
+          TaskNode(title: 'c1', progress: 100),
+          TaskNode(title: 'c2', progress: 100),
         ],
       );
       expect(parent.isEffectivelyDone, true);
@@ -84,11 +88,11 @@ void main() {
       final tree = TaskNode(
         title: 'root',
         children: [
-          TaskNode(title: 'a', status: TaskStatus.done),
+          TaskNode(title: 'a', progress: 100),
           TaskNode(
             title: 'b',
             children: [
-              TaskNode(title: 'b1', status: TaskStatus.done),
+              TaskNode(title: 'b1', progress: 100),
               TaskNode(title: 'b2'),
             ],
           ),
@@ -110,24 +114,72 @@ void main() {
   });
 
   group('序列化', () {
-    test('TaskNode JSON 往返一致', () {
-      final n = TaskNode(
+    test('TaskNode JSON 往返一致（叶子进度 / 父任务汇总）', () {
+      final leaf = TaskNode(
         title: '任务',
         notes: '备注',
-        status: TaskStatus.doing,
-        manualProgress: 40,
+        progress: 40,
         dueDate: DateTime.utc(2026, 1, 15),
-        children: [TaskNode(title: '子任务', status: TaskStatus.done)],
       );
-      final restored = TaskNode.fromJson(n.toJson());
-      expect(restored.id, n.id);
-      expect(restored.title, '任务');
-      expect(restored.notes, '备注');
-      expect(restored.status, TaskStatus.doing);
-      expect(restored.manualProgress, 40);
-      expect(restored.dueDate, DateTime.utc(2026, 1, 15));
-      expect(restored.children.single.title, '子任务');
-      expect(restored.children.single.status, TaskStatus.done);
+      final restoredLeaf = TaskNode.fromJson(leaf.toJson());
+      expect(restoredLeaf.id, leaf.id);
+      expect(restoredLeaf.title, '任务');
+      expect(restoredLeaf.notes, '备注');
+      expect(restoredLeaf.progress, 40);
+      expect(restoredLeaf.status, TaskStatus.doing);
+      expect(restoredLeaf.dueDate, DateTime.utc(2026, 1, 15));
+
+      final parent = TaskNode(
+        title: '父',
+        children: [
+          TaskNode(title: 'c1', progress: 100),
+          TaskNode(title: 'c2'), // 0
+        ],
+      );
+      final restoredParent = TaskNode.fromJson(parent.toJson());
+      expect(restoredParent.progress, 50); // 子任务汇总
+      expect(restoredParent.status, TaskStatus.doing);
+      expect(restoredParent.children[0].title, 'c1');
+      expect(restoredParent.children[0].progress, 100);
+      expect(restoredParent.children[0].status, TaskStatus.done);
+    });
+
+    test('宽容解析：progress 为浮点数时保留小数，不致整个文件报废', () {
+      final n = TaskNode.fromJson({'title': 'a', 'progress': 50.7});
+      expect(n.progress, 50.7);
+      expect(n.status, TaskStatus.doing);
+    });
+
+    test('旧格式迁移：status + manualProgress → progress', () {
+      // 手动进度优先（未完成状态）
+      final a = TaskNode.fromJson({
+        'title': 'a',
+        'status': 'doing',
+        'manualProgress': 30,
+      });
+      expect(a.progress, 30);
+      expect(a.status, TaskStatus.doing);
+      // 已完成状态忽略手动进度（复刻旧版语义）
+      final b = TaskNode.fromJson({
+        'title': 'b',
+        'status': 'done',
+        'manualProgress': 30,
+      });
+      expect(b.progress, 100);
+      expect(b.status, TaskStatus.done);
+      // 无手动进度 → 按状态推导
+      final c = TaskNode.fromJson({'title': 'c', 'status': 'doing'});
+      expect(c.progress, 50);
+    });
+
+    test('宽容解析：日期字段非字符串时置 null，不抛异常', () {
+      final n = TaskNode.fromJson({
+        'title': 'a',
+        'dueDate': 123,
+        'createdAt': 456,
+      });
+      expect(n.dueDate, isNull);
+      expect(n.createdAt, isNotNull); // 解析失败回落为构造默认值
     });
 
     test('AppData JSON 往返一致', () {
@@ -136,7 +188,7 @@ void main() {
           Project(
             name: '项目1',
             description: 'desc',
-            roots: [TaskNode(title: 't1', status: TaskStatus.done)],
+            roots: [TaskNode(title: 't1', progress: 100)],
           ),
         ],
       );
@@ -184,8 +236,7 @@ void main() {
         child.id,
         title: '子任务改',
         notes: '',
-        status: TaskStatus.done,
-        manualProgress: null,
+        progress: 100,
       );
       // 根任务只有一个子任务且已完成 → 汇总进度 100
       expect(state.projects.single.progress, 100);
@@ -210,19 +261,20 @@ void main() {
       expect(t.status, TaskStatus.todo);
     });
 
-    test('cycleStatus 任意切换都清除手动进度（行为对称）', () {
+    test('cycleStatus 按派生状态推进进度（任意进度都能进入循环）', () {
       state.addProject(name: 'P');
       final pid = state.projects.single.id;
-      final t = state.addTask(pid, title: 't', manualProgress: 30);
-      state.cycleStatus(t.id); // todo → doing
+      final t = state.addTask(pid, title: 't', progress: 30); // doing
       expect(t.status, TaskStatus.doing);
-      expect(t.manualProgress, isNull);
-      expect(t.progress, 50); // 回归状态驱动
       state.cycleStatus(t.id); // doing → done
-      expect(t.manualProgress, isNull);
+      expect(t.progress, 100);
+      expect(t.status, TaskStatus.done);
       state.cycleStatus(t.id); // done → todo
-      expect(t.manualProgress, isNull);
       expect(t.progress, 0);
+      expect(t.status, TaskStatus.todo);
+      state.cycleStatus(t.id); // todo → doing
+      expect(t.progress, 50);
+      expect(t.status, TaskStatus.doing);
     });
 
     test('deleteTask 清理整棵子树的展开状态', () {

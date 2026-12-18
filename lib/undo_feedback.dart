@@ -2,6 +2,13 @@ import 'package:flutter/material.dart';
 
 import 'app_state.dart';
 
+/// 确认对话框的退场动画时长（DialogRoute 默认 150ms 淡出）。
+///
+/// 删除确认点「删除」后，showDialog 的 Future 会立即完成（退场动画仍在
+/// 播放）。若立刻改数据，「对话框淡出 + 列表内容突变 + SnackBar 进场」
+/// 会同帧叠加，造成画面闪动；删除操作应等待此时长后再执行。
+const Duration kDialogExitDuration = Duration(milliseconds: 150);
+
 /// 删除反馈 SnackBar：显示删除消息 + 5 秒「撤销」动作。
 ///
 /// 撤销调用 [AppState.performUndo] 恢复删除前的快照；

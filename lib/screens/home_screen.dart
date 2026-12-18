@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../accent_schemes.dart';
 import '../app_state.dart';
 import '../models.dart';
+import '../motion.dart';
 import '../undo_feedback.dart';
 import 'project_form_dialog.dart';
 
@@ -36,25 +37,30 @@ class HomeScreen extends StatelessWidget {
   Future<void> _confirmDelete(BuildContext context, Project p) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除项目'),
-        content: Text('确定删除项目「${p.name}」吗？其中所有任务将一并删除，不可恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
+      builder: (ctx) => PopIn(
+        child: AlertDialog(
+          title: const Text('删除项目'),
+          content: Text('确定删除项目「${p.name}」吗？其中所有任务将一并删除（删除后可在 5 秒内撤销）。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
       ),
     );
     if (ok == true) {
+      // 等确认对话框退场动画结束再删除：避免「对话框淡出 + 卡片消失 +
+      // 列表位移 + SnackBar 进场」同帧叠加造成闪动（见 kDialogExitDuration）
+      await Future<void>.delayed(kDialogExitDuration);
       state.deleteProject(p.id);
       if (context.mounted) {
         showUndoSnackBar(context, state, '已删除项目「${p.name}」');
@@ -68,15 +74,17 @@ class HomeScreen extends StatelessWidget {
     if (!context.mounted) return;
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('数据存储位置'),
-        content: Text(loc ?? '未知\n\n所有数据保存在本地，不会上传到任何服务器。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('知道了'),
-          ),
-        ],
+      builder: (ctx) => PopIn(
+        child: AlertDialog(
+          title: const Text('数据存储位置'),
+          content: Text(loc ?? '未知\n\n所有数据保存在本地，不会上传到任何服务器。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -127,24 +135,26 @@ class HomeScreen extends StatelessWidget {
     if (file == null || !context.mounted) return;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入数据'),
-        content: const Text(
-          '导入将覆盖当前全部数据（项目与任务），且不可撤销。确定继续吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) => PopIn(
+        child: AlertDialog(
+          title: const Text('导入数据'),
+          content: const Text(
+            '导入将覆盖当前全部数据（项目与任务），且不可撤销。确定继续吗？',
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('导入并覆盖'),
-          ),
-        ],
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('导入并覆盖'),
+            ),
+          ],
+        ),
       ),
     );
     if (ok != true) return;
@@ -427,8 +437,8 @@ class _ProjectCardState extends State<_ProjectCard> {
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
+        duration: motionDuration(context, kMotionMicro),
+        curve: kMotionMicroCurve,
         margin: const EdgeInsets.symmetric(vertical: 6),
         // 粗野主义卡片：表面色 + 墨色粗边框 + 硬偏移阴影（无模糊）
         decoration: BoxDecoration(
@@ -539,13 +549,26 @@ class _ProjectCardState extends State<_ProjectCard> {
                                   width: 1.5,
                                 ),
                               ),
+                              // 进度填充补间（kMotionProgress）：% 数字即时更新
                               child: ClipRRect(
                                 borderRadius: BorderRadius.circular(4),
-                                child: LinearProgressIndicator(
-                                  value: progress / 100,
-                                  minHeight: 8,
-                                  backgroundColor:
-                                      scheme.surfaceContainerHighest,
+                                child: TweenAnimationBuilder<double>(
+                                  tween: Tween<double>(
+                                    begin: 0,
+                                    end: progress / 100,
+                                  ),
+                                  duration: motionDuration(
+                                    context,
+                                    kMotionProgress,
+                                  ),
+                                  curve: kMotionEnter,
+                                  builder: (context, value, child) =>
+                                      LinearProgressIndicator(
+                                    value: value,
+                                    minHeight: 8,
+                                    backgroundColor:
+                                        scheme.surfaceContainerHighest,
+                                  ),
                                 ),
                               ),
                             ),
@@ -598,8 +621,8 @@ class _AddProjectCardState extends State<_AddProjectCard> {
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
+        duration: motionDuration(context, kMotionMicro),
+        curve: kMotionMicroCurve,
         margin: const EdgeInsets.symmetric(vertical: 6),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(8),

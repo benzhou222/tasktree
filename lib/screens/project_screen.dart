@@ -3,10 +3,17 @@ import 'package:flutter/material.dart';
 import '../accent_schemes.dart';
 import '../app_state.dart';
 import '../models.dart';
+import '../motion.dart';
 import '../undo_feedback.dart';
 import 'project_form_dialog.dart';
 import 'task_editor.dart';
 import 'task_tile.dart';
+
+/// 顶部统计区的中段与下边距（px）。
+///
+/// B 段（进度条 → 分隔线）= 中段 [_bandGap] + 统计文字行高 + 下边距 [_bandGap]；
+/// A 段（顶栏 → 进度条）取同值作上边距，使两段相等
+const double _bandGap = 4;
 
 class _Row {
   const _Row(this.node, this.depth, this.isLast, this.notLast);
@@ -82,7 +89,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
     return rows;
   }
 
-  /// 行内“新任务”入口：交给 [_AddTaskButton]（带边框 + 悬停动态阴影 + 行对齐）
+  /// 行内“新建任务”入口：交给 [_AddTaskButton]（带边框 + 悬停动态阴影 + 内容居中）
   Widget _addTaskButton(BuildContext context, String projectId) {
     return _AddTaskButton(
       onTap: () => showTaskEditor(context, state: state, projectId: projectId),
@@ -118,25 +125,30 @@ class _ProjectScreenState extends State<ProjectScreen> {
   Future<void> _confirmDeleteProject(Project p) async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除项目'),
-        content: Text('确定删除项目「${p.name}」吗？其中所有任务将一并删除，不可恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
+      builder: (ctx) => PopIn(
+        child: AlertDialog(
+          title: const Text('删除项目'),
+          content: Text('确定删除项目「${p.name}」吗？其中所有任务将一并删除（删除后可在 5 秒内撤销）。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
       ),
     );
     if (ok == true) {
+      // 等确认对话框退场动画结束再删除：避免「对话框淡出 + 卡片消失 +
+      // 页面切换 + SnackBar 进场」同帧叠加造成闪动（见 kDialogExitDuration）
+      await Future<void>.delayed(kDialogExitDuration);
       state.deleteProject(p.id);
       state.closeProject();
       if (mounted) {
@@ -163,6 +175,13 @@ class _ProjectScreenState extends State<ProjectScreen> {
 
     final rows = _rows(project);
     final theme = Theme.of(context);
+    // 统计文字行高（bodySmall = fontSize × height）：参与 A 段计算，使 A = B 段
+    final statsLineHeight =
+        (theme.textTheme.bodySmall?.fontSize ?? 12) *
+            (theme.textTheme.bodySmall?.height ?? 1.33);
+    final statsStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurface,
+    );
 
     return PopScope(
       // Android 系统返回键/返回手势：回到首页，而不是退出应用
@@ -171,6 +190,8 @@ class _ProjectScreenState extends State<ProjectScreen> {
         if (!didPop) state.closeProject();
       },
       child: Scaffold(
+        // 顶栏空白处/标题点击 = 展开/折叠切换（与总进度栏响应一致）；
+        // 栏内按钮自身点击不受影响（手势竞技场中内层胜出）
         appBar: AppBar(
           leading: _barButton(
             icon: Icons.arrow_back,
@@ -202,16 +223,6 @@ class _ProjectScreenState extends State<ProjectScreen> {
                   state.setFilter('');
                 }
               },
-            ),
-            _barButton(
-              tooltip: '全部展开',
-              icon: Icons.unfold_more,
-              onPressed: () => state.expandAll(true),
-            ),
-            _barButton(
-              tooltip: '全部折叠',
-              icon: Icons.unfold_less,
-              onPressed: () => state.expandAll(false),
             ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 2),
@@ -271,39 +282,63 @@ class _ProjectScreenState extends State<ProjectScreen> {
                 ),
               ),
             // 项目概览
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+            // 点击顶部统计栏位（顶部空白区 + 进度条 + 统计文字）= 全部展开/折叠切换
+            Tooltip(
+              message: state.allParentsExpanded ? '全部折叠' : '全部展开',
+              child: InkWell(
+                onTap: () => state.expandAll(!state.allParentsExpanded),
+                borderRadius: BorderRadius.circular(6),
+                child: Padding(
+                  // A 段（顶栏 → 进度条）= B 段（进度条 → 分隔线：中段 + 文字行高 + 下边距）
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    _bandGap * 2 + statsLineHeight,
+                    16,
+                    _bandGap,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: LinearProgressIndicator(
-                            value: project.progress / 100,
-                            minHeight: 8,
-                            backgroundColor:
-                                theme.colorScheme.surfaceContainerHighest,
+                      Row(
+                        children: [
+                          Expanded(
+                            // 进度填充补间（kMotionProgress）：% 数字与统计文字即时更新
+                            child: TweenAnimationBuilder<double>(
+                              tween: Tween<double>(
+                                begin: 0,
+                                end: project.progress / 100,
+                              ),
+                              duration: motionDuration(
+                                context,
+                                kMotionProgress,
+                              ),
+                              curve: kMotionEnter,
+                              builder: (context, value, child) => ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: value,
+                                  minHeight: 8,
+                                  backgroundColor: theme.colorScheme
+                                      .surfaceContainerHighest,
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 12),
+                          Text(
+                            '${project.progress.toStringAsFixed(0)}%',
+                            style: theme.textTheme.titleSmall,
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(height: _bandGap),
                       Text(
-                        '${project.progress.toStringAsFixed(0)}%',
-                        style: theme.textTheme.titleSmall,
+                        '共 ${project.taskCount} 个任务 · ${project.doneCount} 个已完成',
+                        style: statsStyle,
                       ),
                     ],
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '共 ${project.taskCount} 个任务 · ${project.doneCount} 个已完成',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurface,
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
             const Divider(height: 2),
@@ -357,7 +392,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
                                 projectId: project.id,
                               ),
                               icon: const Icon(Icons.add),
-                              label: const Text('新任务'),
+                              label: const Text('新建任务'),
                             ),
                           ],
                         ],
@@ -365,7 +400,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                      itemCount: rows.length + 1, // +1 = 行内“新任务”入口
+                      itemCount: rows.length + 1, // +1 = 行内“新建任务”入口
                       itemBuilder: (context, i) {
                         if (i == rows.length) {
                           return _addTaskButton(context, project.id);
@@ -399,10 +434,9 @@ class _ProjectScreenState extends State<ProjectScreen> {
   }
 }
 
-/// 行内“新任务”入口：粗野主义带边框按钮。
+/// 行内“新建任务”入口：粗野主义带边框按钮。
 ///
-/// - 左右对齐：外边距（左 12 / 右 4）与任务行一致，按钮盒左右缘与行对齐；
-///   内左 8px 补偿 2px 边框，使「+」与状态图标、文字与标题逐列对齐
+/// - 图标与文字整体水平居中
 /// - 动态阴影：悬停时硬阴影偏移 0 → (3,3) 动画展开（120ms）
 /// - 收窄：垂直内边距 5，比任务行更矮
 class _AddTaskButton extends StatefulWidget {
@@ -428,8 +462,8 @@ class _AddTaskButtonState extends State<_AddTaskButton> {
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOut,
+          duration: motionDuration(context, kMotionMicro),
+          curve: kMotionMicroCurve,
           decoration: BoxDecoration(
             color: scheme.surface,
             borderRadius: BorderRadius.circular(6),
@@ -448,26 +482,18 @@ class _AddTaskButtonState extends State<_AddTaskButton> {
             hoverColor: scheme.primaryContainer.withValues(alpha: 0.5),
             onTap: widget.onTap,
             child: Padding(
-              // 左 8 补偿 2px 边框：内容列与任务行逐列对齐
-              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 8),
+              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 12),
               child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  // 展开箭头占位（与任务行同宽 24）
-                  const SizedBox(width: 24),
-                  // 状态标示槽：与状态 IconButton 同宽 44、「+」居中 → 与状态图标同列
-                  SizedBox(
-                    width: 44,
-                    child: Center(
-                      child: Icon(
-                        Icons.add,
-                        size: 20,
-                        color: scheme.primary,
-                      ),
-                    ),
+                  Icon(
+                    Icons.add,
+                    size: 20,
+                    color: scheme.primary,
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 8),
                   Text(
-                    '新任务',
+                    '新建任务',
                     style: theme.textTheme.bodyLarge?.copyWith(
                       color: scheme.onSurfaceVariant,
                       fontWeight: FontWeight.w600,

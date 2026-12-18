@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -31,7 +32,7 @@ void main() {
   test('save → load 往返一致', () async {
     final data = AppData(
       projects: [
-        Project(name: 'P', roots: [TaskNode(title: 't', status: TaskStatus.done)]),
+        Project(name: 'P', roots: [TaskNode(title: 't', progress: 100)]),
       ],
     );
     await storage.save(data);
@@ -75,5 +76,31 @@ void main() {
     await storage.save(AppData(projects: [Project(name: '新')]));
     final restored = await storage.load();
     expect(restored.projects.single.name, '新');
+  });
+
+  test('覆盖保存成功后不残留 .bak / .tmp', () async {
+    await storage.save(AppData(projects: [Project(name: '旧')]));
+    await storage.save(AppData(projects: [Project(name: '新')]));
+    final leftovers = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.bak') || f.path.endsWith('.tmp'))
+        .toList();
+    expect(leftovers, isEmpty);
+  });
+
+  test('主文件缺失但存在 .bak 时，load 从 .bak 恢复（模拟保存中途崩溃）', () async {
+    final file = await storage.dataFile();
+    final bak = File('${file.path}.bak');
+    await bak.writeAsString(
+      jsonEncode(AppData(projects: [Project(name: '恢复')]).toJson()),
+    );
+
+    final data = await storage.load();
+    expect(data.projects.single.name, '恢复');
+    expect(storage.loadError, isNull);
+    // .bak 已改回主路径
+    expect(await file.exists(), isTrue);
+    expect(await bak.exists(), isFalse);
   });
 }

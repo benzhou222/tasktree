@@ -3,11 +3,15 @@ import 'package:flutter/material.dart';
 import '../accent_schemes.dart';
 import '../app_state.dart';
 import '../models.dart';
+import '../motion.dart';
 import '../undo_feedback.dart';
 import 'task_editor.dart';
 
 /// 树状视图层级连接线绘制层的 key（测试用）
 const Key kTreeGuideKey = Key('tree-guides');
+
+/// 任务行进场动画层（opacity）的 key（测试用）
+const Key kRowEnterKey = Key('row-enter');
 
 /// 拖拽放置的数据
 class DropTarget {
@@ -24,8 +28,8 @@ enum _DropZone { before, into, after }
 ///
 /// 交互设计（新粗野主义）：
 /// - 行 = 粗边框块（悬停出现硬偏移阴影）；进度 = 行背景薄荷填充（宽 = 进度%）
-/// - 点击任务行：展开/折叠子任务（叶子任务无操作）
-/// - 状态图标：叶子任务点击循环切换（待办 → 进行中 → 已完成）；
+/// - 点击任务行：有子任务时展开/折叠；叶子任务（末端树叶）直接进入编辑页
+/// - 状态图标：叶子任务点击循环切换（待处理 → 进行中 → 已完成）；
 ///   父任务的标示由所有子任务的汇总进度决定（不可点击）
 /// - 行尾直接按钮：添加子任务、编辑；低频操作收进「⋯」菜单：
 ///   复制任务（含子树）、粘贴为子任务 / 粘贴到此任务之后（仅剪贴板非空时）、
@@ -64,8 +68,7 @@ class TaskTile extends StatefulWidget {
   State<TaskTile> createState() => _TaskTileState();
 }
 
-class _TaskTileState extends State<TaskTile>
-    with SingleTickerProviderStateMixin {
+class _TaskTileState extends State<TaskTile> with TickerProviderStateMixin {
   /// 拖动悬停在本行时的当前落点区域；null = 未悬停或被拒绝
   _DropZone? _zone;
 
@@ -76,12 +79,22 @@ class _TaskTileState extends State<TaskTile>
   late final AnimationController _popController;
   late final Animation<double> _popScale;
 
+  /// 行进场动画：首次挂载播一次（opacity 0→1 + 水平位移 (-16,0)→0）
+  late final AnimationController _enterController;
+  late final Animation<double> _enterFade;
+  bool _enterPlayed = false;
+
+  /// 行退场动画：删除确认时播放（SizeTransition 收拢 + 淡出）
+  late final AnimationController _exitController;
+  late final Animation<double> _exitScale;
+  late final Animation<double> _exitFade;
+
   @override
   void initState() {
     super.initState();
     _popController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 260),
+      duration: kMotionExpressive,
     );
     _popScale = TweenSequence<double>([
       TweenSequenceItem(
@@ -93,11 +106,44 @@ class _TaskTileState extends State<TaskTile>
         weight: 60,
       ),
     ]).animate(_popController);
+
+    _enterController = AnimationController(
+      vsync: this,
+      duration: kMotionComponent,
+    );
+    _enterFade = CurvedAnimation(parent: _enterController, curve: kMotionEnter);
+
+    _exitController = AnimationController(
+      vsync: this,
+      duration: kMotionComponent,
+    );
+    final exitCurve = CurvedAnimation(
+      parent: _exitController,
+      curve: kMotionExit,
+    );
+    _exitScale = Tween<double>(begin: 1.0, end: 0.0).animate(exitCurve);
+    _exitFade = Tween<double>(begin: 1.0, end: 0.0).animate(exitCurve);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 进场动画只在首次挂载播一次；reduced-motion 时直接跳到终态
+    if (!_enterPlayed) {
+      _enterPlayed = true;
+      if (motionEnabled(context)) {
+        _enterController.forward();
+      } else {
+        _enterController.value = 1.0;
+      }
+    }
   }
 
   @override
   void dispose() {
     _popController.dispose();
+    _enterController.dispose();
+    _exitController.dispose();
     super.dispose();
   }
 
@@ -109,17 +155,10 @@ class _TaskTileState extends State<TaskTile>
   /// 硬阴影颜色：见 [hardShadowColor]
   Color _shadowColor(ThemeData theme) => hardShadowColor(theme);
 
-  /// 状态标示颜色：
-  /// - 父任务（有子任务）：由所有子任务的汇总进度决定
-  ///   （0% → 待办灰；>0% → 进行中奶油黄；~100% → 完成薄荷）
-  /// - 叶子任务：由自身状态决定
+  /// 状态标示颜色：由 [TaskNode.status] 派生（进度 0 = 待处理灰 /
+  /// 1–99 = 进行中奶油黄 / 100 = 完成薄荷）。父任务的状态由子任务
+  /// 汇总进度决定，叶子任务由自身进度决定。
   Color _statusColor(ThemeData theme) {
-    if (node.isEffectivelyDone) return theme.colorScheme.secondary;
-    if (node.hasChildren) {
-      return node.progress > 0
-          ? theme.colorScheme.tertiary
-          : theme.colorScheme.onSurfaceVariant;
-    }
     switch (node.status) {
       case TaskStatus.todo:
         return theme.colorScheme.onSurfaceVariant;
@@ -132,10 +171,6 @@ class _TaskTileState extends State<TaskTile>
 
   /// 状态标示图标（规则同 [_statusColor]）
   IconData _statusIcon() {
-    if (node.isEffectivelyDone) return Icons.check_circle;
-    if (node.hasChildren) {
-      return node.progress > 0 ? Icons.pending : Icons.circle_outlined;
-    }
     switch (node.status) {
       case TaskStatus.todo:
         return Icons.circle_outlined;
@@ -150,29 +185,42 @@ class _TaskTileState extends State<TaskTile>
     final hasChildren = node.hasChildren;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除任务'),
-        content: Text(
-          hasChildren
-              ? '「${node.title}」及其所有子任务都会被删除，确定吗？'
-              : '确定删除「${node.title}」吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) => PopIn(
+        child: AlertDialog(
+          title: const Text('删除任务'),
+          content: Text(
+            hasChildren
+                ? '「${node.title}」及其所有子任务都会被删除，确定吗？'
+                  '（删除后可在 5 秒内撤销）'
+                : '确定删除「${node.title}」吗？（删除后可在 5 秒内撤销）',
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
       ),
     );
     if (ok == true) {
+      // 等确认对话框退场动画结束再删除：避免「对话框淡出 + 行消失 +
+      // 列表位移 + SnackBar 进场」同帧叠加造成闪动（见 kDialogExitDuration）
+      await Future<void>.delayed(kDialogExitDuration);
+      // 行退场编排：收拢 + 淡出（reduced-motion 时归零跳过）。
+      // 若本行在动画期间被卸载（如用户返回首页），固定时长等待仍会完成，
+      // 删除不被动画阻塞
+      if (context.mounted && motionEnabled(context)) {
+        _exitController.forward();
+        await Future<void>.delayed(kMotionComponent);
+      }
       state.deleteTask(node.id);
       if (context.mounted) {
         showUndoSnackBar(
@@ -217,7 +265,7 @@ class _TaskTileState extends State<TaskTile>
     // 树状视图：层级连接线绘制在行内；列表视图：整体缩进
     final tree = state.viewMode == TaskViewMode.tree;
 
-    return Padding(
+    final Widget row = Padding(
       padding: EdgeInsets.only(
         left: tree ? 0 : depth * 22.0,
         right: 4,
@@ -280,10 +328,14 @@ class _TaskTileState extends State<TaskTile>
             ),
             child: Stack(
               children: [
-                // 树状视图：层级连接线（│├└），不拦截点击
-                if (tree)
-                  Positioned.fill(
-                    child: IgnorePointer(
+                // 树状视图：层级连接线（│├└），不拦截点击。
+                // 层常驻（列表视图时全透明），随视图切换淡入/淡出
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: AnimatedOpacity(
+                      opacity: tree ? 1.0 : 0.0,
+                      duration: motionDuration(context, kMotionComponent),
+                      curve: kMotionMicroCurve,
                       child: CustomPaint(
                         key: kTreeGuideKey,
                         painter: _TreeGuidePainter(
@@ -295,6 +347,7 @@ class _TaskTileState extends State<TaskTile>
                       ),
                     ),
                   ),
+                ),
                 Padding(
                   padding: EdgeInsets.only(left: tree ? depth * 22.0 : 0),
                   child: _buildRow(
@@ -330,6 +383,27 @@ class _TaskTileState extends State<TaskTile>
             ),
           );
         },
+      ),
+    );
+
+    // 行进场：opacity 0→1 + 水平位移 (-16,0)→0，首次挂载播一次。
+    // 行退场：收拢 + 淡出（删除确认编排，见 [_confirmDelete]）。
+    // 退场包裹常驻（未退场时控制器在 0 = 终态 1.0/1.0）：若按状态切换
+    // 包裹层，同位置 widget 类型变化会导致整行元素树重挂载、捕获的
+    // context 失效（SnackBar 无法弹出），故常驻包裹只由动画驱动
+    return AnimatedBuilder(
+      animation: _enterController,
+      builder: (context, child) => Opacity(
+        key: kRowEnterKey,
+        opacity: _enterFade.value,
+        child: Transform.translate(
+          offset: Offset(-16.0 * (1.0 - _enterFade.value), 0),
+          child: child!,
+        ),
+      ),
+      child: FadeTransition(
+        opacity: _exitFade,
+        child: SizeTransition(sizeFactor: _exitScale, child: row),
       ),
     );
   }
@@ -402,15 +476,17 @@ class _TaskTileState extends State<TaskTile>
     final scheme = theme.colorScheme;
     final ink = scheme.outline;
     return InkWell(
-      // 点击任务行 = 展开/折叠（叶子任务无操作）
-      onTap: node.hasChildren ? () => state.toggleExpanded(node.id) : null,
+      // 点击任务行：父任务 = 展开/折叠；叶子任务 = 直接进入编辑页
+      onTap: node.hasChildren
+          ? () => state.toggleExpanded(node.id)
+          : () => showTaskEditor(context, state: state, taskId: node.id),
       borderRadius: BorderRadius.circular(6),
       child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOut,
+          duration: motionDuration(context, kMotionMicro),
+          curve: kMotionMicroCurve,
           decoration: BoxDecoration(
             color: highlight ? scheme.primaryContainer : scheme.surface,
             borderRadius: BorderRadius.circular(6),
@@ -452,8 +528,11 @@ class _TaskTileState extends State<TaskTile>
                           child: node.hasChildren
                               ? AnimatedRotation(
                                   turns: expanded ? 0.25 : 0.0,
-                                  duration: const Duration(milliseconds: 200),
-                                  curve: Curves.easeInOut,
+                                  duration: motionDuration(
+                                    context,
+                                    kMotionComponent,
+                                  ),
+                                  curve: kMotionMicroCurve,
                                   child: Icon(
                                     Icons.chevron_right,
                                     size: 20,
@@ -531,7 +610,7 @@ class _TaskTileState extends State<TaskTile>
                         // ── 常用操作：直接显示的粗边框方形按钮（间距 4 对齐顶栏）──
                         _brutalIconButton(
                           theme,
-                          icon: Icons.add,
+                          icon: Icons.playlist_add,
                           iconColor: scheme.primary,
                           tooltip: '添加子任务',
                           onPressed: () => showTaskEditor(

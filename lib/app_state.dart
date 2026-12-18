@@ -152,8 +152,7 @@ class AppState extends ChangeNotifier {
     String? parentId,
     required String title,
     String notes = '',
-    TaskStatus status = TaskStatus.todo,
-    int? manualProgress,
+    double progress = 0,
     DateTime? dueDate,
   }) {
     final p = projectById(projectId);
@@ -163,8 +162,7 @@ class AppState extends ChangeNotifier {
     final node = TaskNode(
       title: title,
       notes: notes,
-      status: status,
-      manualProgress: manualProgress,
+      progress: progress,
       dueDate: dueDate,
     );
     if (parentId == null) {
@@ -187,8 +185,7 @@ class AppState extends ChangeNotifier {
     String id, {
     required String title,
     required String notes,
-    required TaskStatus status,
-    int? manualProgress,
+    required double progress,
     DateTime? dueDate,
   }) {
     final loc = _locate(id);
@@ -196,8 +193,7 @@ class AppState extends ChangeNotifier {
     final n = loc.node;
     n.title = title;
     n.notes = notes;
-    n.status = status;
-    n.manualProgress = manualProgress;
+    n.progress = progress;
     n.dueDate = dueDate;
     n.updatedAt = DateTime.now();
     notifyListeners();
@@ -249,32 +245,32 @@ class AppState extends ChangeNotifier {
     return false;
   }
 
-  /// 循环切换状态：待办 → 进行中 → 已完成 → 待办
+  /// 循环切换状态：待处理 → 进行中 → 已完成 → 待处理
   ///
-  /// 任意切换都会清除手动进度，回归状态驱动（行为对称）。
+  /// 状态由进度派生，因此切换即推进进度到下一档
+  /// （0 → 50 → 100 → 0）。
   void cycleStatus(String id) {
     final loc = _locate(id);
     if (loc == null) return;
     final n = loc.node;
     switch (n.status) {
       case TaskStatus.todo:
-        n.status = TaskStatus.doing;
+        n.progress = TaskStatus.doing.progress;
       case TaskStatus.doing:
-        n.status = TaskStatus.done;
+        n.progress = TaskStatus.done.progress;
       case TaskStatus.done:
-        n.status = TaskStatus.todo;
+        n.progress = TaskStatus.todo.progress;
     }
-    n.manualProgress = null;
     n.updatedAt = DateTime.now();
     notifyListeners();
     _scheduleSave();
   }
 
-  /// 把整棵子树设为指定状态
+  /// 把整棵子树设为指定状态（进度推进到该状态的规范值）
   void setSubtreeStatus(String id, TaskStatus status) {
     final loc = _locate(id);
     if (loc == null) return;
-    loc.node.applySubtreeStatus(status);
+    loc.node.applySubtreeProgress(status.progress);
     notifyListeners();
     _scheduleSave();
   }
@@ -433,12 +429,13 @@ class AppState extends ChangeNotifier {
   }
 
   /// 撤销最近一次删除：恢复到删除前的快照
+  ///
+  /// 剪贴板是游离深拷贝，与删除无关，撤销不影响剪贴板内容。
   void performUndo() {
     final snap = _undoSnapshot;
     if (snap == null) return;
     _undoSnapshot = null;
     _data = snap;
-    _clipboard = null;
     notifyListeners();
     _scheduleSave();
   }
@@ -459,7 +456,8 @@ class AppState extends ChangeNotifier {
 
   /// 导入 JSON 数据：解析/校验失败返回 false 且不改动当前数据。
   ///
-  /// 成功后重置会话态（当前项目/过滤/展开/剪贴板），避免残留引用。
+  /// 成功后重置会话态（当前项目/过滤/展开/剪贴板/撤销快照），
+  /// 避免旧删除的撤销快照把刚导入的数据整个回滚掉。
   bool importJson(String raw) {
     try {
       final decoded = jsonDecode(raw);
@@ -472,6 +470,7 @@ class AppState extends ChangeNotifier {
     _filter = '';
     _expanded.clear();
     _clipboard = null;
+    _undoSnapshot = null;
     notifyListeners();
     _scheduleSave();
     return true;
@@ -512,7 +511,7 @@ class AppState extends ChangeNotifier {
     _scheduleSave();
   }
 
-  /// 背景基调（暖纸/冷调/纯黑，用户可选）
+  /// 背景基调（暖调/冷调/纯调，用户可选）
   BaseTone get baseTone => _data.baseTone;
 
   void setBaseTone(BaseTone tone) {
@@ -539,6 +538,24 @@ class AppState extends ChangeNotifier {
       _expanded.clear();
     }
     notifyListeners();
+  }
+
+  /// 当前项目内所有父任务是否均已展开：
+  /// 顶栏「展开/折叠」切换按钮据此决定图标与提示文案
+  bool get allParentsExpanded {
+    final project = currentProject;
+    if (project == null) return false;
+    var all = true;
+    void walk(TaskNode n) {
+      if (n.hasChildren && !_expanded.contains(n.id)) all = false;
+      for (final c in n.children) {
+        walk(c);
+      }
+    }
+    for (final r in project.roots) {
+      walk(r);
+    }
+    return all;
   }
 
   void _collectIds(List<TaskNode> nodes) {

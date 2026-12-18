@@ -43,6 +43,35 @@ void main() {
     expect(state.projectById(pid)!.roots.single.title, '父');
   });
 
+  test('performUndo 不清空剪贴板', () {
+    final state = AppState(storage: _NoOpStorage());
+    addTearDown(state.dispose);
+    state.addProject(name: 'P');
+    final pid = state.projects.single.id;
+    final a = state.addTask(pid, title: 'a');
+    final b = state.addTask(pid, title: 'b');
+    state.copyTask(a.id);
+    state.deleteTask(b.id);
+    state.performUndo();
+    // 剪贴板是游离深拷贝，与删除无关：撤销后仍可粘贴
+    expect(state.hasClipboard, isTrue);
+    expect(state.clipboardTitle, 'a');
+  });
+
+  test('importJson 清空撤销快照（旧快照不得回滚导入数据）', () {
+    final state = AppState(storage: _NoOpStorage());
+    addTearDown(state.dispose);
+    state.addProject(name: 'P');
+    final pid = state.projects.single.id;
+    state.addTask(pid, title: 't');
+    final json = state.exportJson();
+    state.deleteTask(state.projectById(pid)!.roots.single.id);
+    expect(state.hasUndo, isTrue);
+    expect(state.importJson(json), isTrue);
+    expect(state.hasUndo, isFalse);
+    expect(state.projectById(pid)!.roots, hasLength(1));
+  });
+
   test('撤销恢复被删项目', () {
     final state = AppState(storage: _NoOpStorage());
     addTearDown(state.dispose);
@@ -59,7 +88,7 @@ void main() {
     addTearDown(state.dispose);
     state.addProject(name: 'P', description: 'd');
     final pid = state.projects.single.id;
-    state.addTask(pid, title: 't', status: TaskStatus.doing);
+    state.addTask(pid, title: 't', progress: 50);
     final json = state.exportJson();
 
     final other = AppState(storage: _NoOpStorage());

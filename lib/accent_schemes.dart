@@ -74,18 +74,18 @@ Color hardShadowColor(ThemeData theme) {
 /// 背景基调：浅色/深色模式的底色与表面色族（用户可选）。
 ///
 /// 强调色相与结构语言不变，只换"纸"的底色：
-/// 暖纸（默认奶油系）/ 冷调（中性偏蓝灰）/ 纯黑（纯白 + 近黑 OLED 友好）。
+/// 暖调（默认奶油系）/ 冷调（中性偏蓝灰）/ 纯调（纯白 + 近黑 OLED 友好）。
 enum BaseTone { warm, cool, black }
 
 extension BaseToneX on BaseTone {
   String get label {
     switch (this) {
       case BaseTone.warm:
-        return '暖纸调';
+        return '暖调';
       case BaseTone.cool:
         return '冷调';
       case BaseTone.black:
-        return '纯黑调';
+        return '纯调';
     }
   }
 }
