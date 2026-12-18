@@ -360,6 +360,53 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
     });
+
+    testWidgets('撤销 SnackBar：5 秒后自动消失（真实结构 + 自动保存冲刷）',
+        (tester) async {
+      final state = AppState(storage: _NoOpStorage());
+      addTearDown(state.dispose);
+      state.addProject(name: 'P');
+      final pid = state.projects.single.id;
+      state.addTask(pid, title: '任务A');
+      await tester.pump(const Duration(milliseconds: 400));
+      state.openProject(pid);
+
+      // 忠实复刻 main.dart 结构：ListenableBuilder 内包 ScaffoldMessenger
+      // （GlobalKey 保活）+ MaterialApp，删除触发 notifyListeners 重建
+      final messengerKey = GlobalKey<ScaffoldMessengerState>();
+      await tester.pumpWidget(ListenableBuilder(
+        listenable: state,
+        builder: (context, _) => ScaffoldMessenger(
+          key: messengerKey,
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            home: ProjectScreen(state: state),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('更多操作').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除任务'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已删除'), findsOneWidget);
+
+      // 冲刷删除触发的自动保存（400ms 防抖 → save → 可能的 notifyListeners）
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已删除'), findsOneWidget);
+
+      // 5 秒后自动消失
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已删除'), findsNothing);
+
+      // 冲刷自动保存防抖（400ms）
+      await tester.pump(const Duration(milliseconds: 400));
+    });
   });
 
   group('任务行菜单', () {

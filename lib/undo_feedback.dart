@@ -13,6 +13,10 @@ const Duration kDialogExitDuration = Duration(milliseconds: 150);
 ///
 /// 撤销调用 [AppState.performUndo] 恢复删除前的快照；
 /// 超过时限后 SnackBar 自动消失，快照仍保留到下一次删除（单层撤销）。
+///
+/// 注意：Flutter 对带 action 的 SnackBar 默认 `persist: true`（计时器
+/// 到期也不消失，只能点 action/关闭图标）。本应用语义是「5 秒撤销窗口」，
+/// 故显式 `persist: false` 让自动消失生效。
 void showUndoSnackBar(
   BuildContext context,
   AppState state,
@@ -24,6 +28,7 @@ void showUndoSnackBar(
     SnackBar(
       content: Text(message),
       duration: const Duration(seconds: 5),
+      persist: false,
       action: SnackBarAction(label: '撤销', onPressed: state.performUndo),
     ),
   );
